@@ -1142,10 +1142,20 @@ pub async fn emit_agent_blocks(
 // Media file -> ACP content block
 // ---------------------------------------------------------------------------
 
-/// Decoded-byte cap for media carried inline in an ACP content block.
-/// Generated images are normally well under this; anything larger is
-/// re-encoded (images) or downgraded to a `resource_link`.
-pub const MAX_INLINE_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+/// Serialized-JSON budget for one inline non-text ACP content block.
+///
+/// Some ACP clients bound live transcript retention by replacing any
+/// non-text block whose serialized JSON exceeds 64 KiB with a marker.
+/// Keep inline media at 80% of that bound so the image/audio/resource
+/// envelope and base64 expansion cannot push a block over the client cap.
+/// Images are downscaled/re-encoded to fit; other oversize media degrades
+/// to a `resource_link`.
+pub const MAX_INLINE_BLOCK_JSON_CHARS: usize = 52_428;
+
+/// Approximate decoded-byte budget implied by
+/// [`MAX_INLINE_BLOCK_JSON_CHARS`] after base64 expansion and the JSON
+/// envelope. The serialized block length is the authoritative check.
+pub const MAX_INLINE_MEDIA_BYTES: usize = 38 * 1024;
 
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1175,19 +1185,53 @@ fn file_uri(path: &Path) -> String {
         .unwrap_or_else(|_| format!("file://{}", abs.display()))
 }
 
-/// Re-encode an oversize raster image as JPEG, shrinking until it fits
-/// `cap`. Only PNG/JPEG decode is compiled in; other formats return
-/// `None` and the caller falls back to a `resource_link`.
+/// Re-encode an oversize raster image as JPEG, shrinking until the decoded
+/// JPEG fits `cap`. PNG/JPEG/WebP/GIF/BMP decode is compiled in; other
+/// formats return `None` and the caller falls back to a `resource_link`.
+/// Aspect ratio is preserved and the image is never upscaled. Animated
+/// images degrade to their first frame, which is preferable to a client
+/// replacing the whole block with an oversized-content marker.
 fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
     use std::io::Cursor;
 
+    if cap == 0 {
+        return None;
+    }
     let img = image::load_from_memory(bytes).ok()?;
+    // JPEG has no alpha channel. Composite transparent pixels over white
+    // instead of letting them turn black during conversion.
+    let img = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+        for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
+            let alpha = u32::from(src[3]);
+            for channel in 0..3 {
+                let fg = u32::from(src[channel]);
+                dst[channel] = ((fg * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+        }
+        image::DynamicImage::ImageRgb8(rgb)
+    } else {
+        img
+    };
+
+    // Start at a size that still looks like an image in a chat transcript,
+    // then trade dimensions/quality down until the base64 payload can fit
+    // the strictest known client block budget. Detailed 1600x1600 generated
+    // images normally land in the 640-896px steps; the smaller steps are a
+    // fail-safe for noisy screenshots and photos.
     for (max_dim, quality) in [
-        (2048u32, 82u8),
-        (1600, 78),
-        (1280, 72),
-        (1024, 65),
-        (800, 60),
+        (1024u32, 76u8),
+        (896, 72),
+        (768, 70),
+        (640, 68),
+        (512, 66),
+        (448, 62),
+        (384, 58),
+        (320, 54),
+        (256, 50),
+        (192, 45),
+        (128, 40),
     ] {
         let scaled = if img.width() > max_dim || img.height() > max_dim {
             img.thumbnail(max_dim, max_dim)
@@ -1207,6 +1251,16 @@ fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
     None
 }
 
+fn serialized_block_chars(block: &ContentBlock) -> usize {
+    serde_json::to_string(block)
+        .map(|json| json.encode_utf16().count())
+        .unwrap_or(usize::MAX)
+}
+
+fn raw_cap_for_serialized_cap(serialized_cap: usize, envelope_chars: usize) -> usize {
+    serialized_cap.saturating_sub(envelope_chars) / 4 * 3
+}
+
 /// Map a downloaded media file to the ACP content block a client can
 /// actually render: `image`/`audio` blocks with base64 data, an
 /// embedded `resource` blob for other files (video, documents), and a
@@ -1214,7 +1268,7 @@ fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
 /// file, or over the cap and not re-encodable). Never emits markdown
 /// pointing at an agent-host path.
 pub fn media_content_block(path: &Path, name: &str, mime_type: &str, kind: &str) -> ContentBlock {
-    media_content_block_with_cap(path, name, mime_type, kind, MAX_INLINE_MEDIA_BYTES)
+    media_content_block_with_cap(path, name, mime_type, kind, MAX_INLINE_BLOCK_JSON_CHARS)
 }
 
 pub fn media_content_block_with_cap(
@@ -1281,33 +1335,47 @@ fn media_content_block_inner(
         || (kind == "image" && mime.starts_with("image/") && mime != "image/svg+xml");
     let is_audio = kind == "audio" || mime.starts_with("audio/");
 
+    // `cap` is the serialized JSON length of the whole content block, not
+    // the decoded file size: clients that clamp live blocks measure the
+    // JSON (base64 included), so a 380 KB image is a ~507 KB block.
     if is_image {
-        if bytes.len() <= cap {
-            return ContentBlock::image(
+        if bytes.len() <= raw_cap_for_serialized_cap(cap, 0) {
+            let block = ContentBlock::image(
                 base64::engine::general_purpose::STANDARD.encode(&bytes),
-                mime,
+                mime.clone(),
             );
+            if serialized_block_chars(&block) <= cap {
+                return block;
+            }
         }
-        if let Some(encoded) = reencode_image_under_cap(&bytes, cap) {
-            return ContentBlock::image(
+        let raw_cap = raw_cap_for_serialized_cap(cap, 128);
+        if let Some(encoded) = reencode_image_under_cap(&bytes, raw_cap) {
+            let block = ContentBlock::image(
                 base64::engine::general_purpose::STANDARD.encode(&encoded),
                 "image/jpeg",
             );
+            if serialized_block_chars(&block) <= cap {
+                return block;
+            }
         }
         return ContentBlock::resource_link(file_uri(path), display_name, Some(mime), Some(size));
     }
-    if is_audio && bytes.len() <= cap {
-        return ContentBlock::audio(
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-            mime,
-        );
-    }
-    if bytes.len() <= cap {
-        return ContentBlock::embedded_resource(
-            file_uri(path),
-            mime,
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-        );
+    if bytes.len() <= raw_cap_for_serialized_cap(cap, 0) {
+        let block = if is_audio {
+            ContentBlock::audio(
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+                mime.clone(),
+            )
+        } else {
+            ContentBlock::embedded_resource(
+                file_uri(path),
+                mime.clone(),
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+            )
+        };
+        if serialized_block_chars(&block) <= cap {
+            return block;
+        }
     }
     ContentBlock::resource_link(file_uri(path), display_name, Some(mime), Some(size))
 }

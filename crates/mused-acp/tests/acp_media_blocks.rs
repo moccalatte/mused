@@ -7,7 +7,9 @@ use std::io::Cursor;
 
 use base64::Engine as _;
 use mused_acp::protocol::ContentBlock;
-use mused_acp::streaming::{media_content_block, media_content_block_with_cap};
+use mused_acp::streaming::{
+    media_content_block, media_content_block_with_cap, MAX_INLINE_BLOCK_JSON_CHARS,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -92,6 +94,72 @@ fn oversize_image_is_reencoded_under_the_cap() {
     // Re-encoded payload is a real decodable image.
     let img = image::load_from_memory(&decoded).expect("decodable image");
     assert!(img.width() <= 800 && img.height() <= 800);
+}
+
+#[test]
+fn large_generated_webp_is_compressed_under_client_block_cap() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("solar-panel.webp");
+    // Deterministic noise: a 1600x1600 generated image whose WebP payload
+    // is far above a strict client's 64 KiB serialized-block bound.
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u8
+    };
+    let img = image::RgbImage::from_fn(1600, 1200, |_, _| image::Rgb([next(), next(), next()]));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::WebP)
+        .unwrap();
+    assert!(bytes.len() > 256 * 1024, "fixture must be oversize");
+    fs::write(&path, &bytes).unwrap();
+
+    let block = media_content_block(&path, "Solar panel 3D", "image/webp", "image");
+
+    assert_eq!(block.block_type, "image", "still inline: {block:?}");
+    assert_eq!(block.mime_type.as_deref(), Some("image/jpeg"));
+    let wire = serde_json::to_string(&block).unwrap();
+    assert!(
+        wire.encode_utf16().count() <= MAX_INLINE_BLOCK_JSON_CHARS,
+        "serialized block {} chars exceeds target {}",
+        wire.encode_utf16().count(),
+        MAX_INLINE_BLOCK_JSON_CHARS
+    );
+    assert!(wire.encode_utf16().count() <= 64 * 1024);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(block.data.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(&decoded[..3], b"\xff\xd8\xff", "JPEG magic bytes");
+    let img = image::load_from_memory(&decoded).expect("decodable JPEG");
+    assert!(img.width() < 1600 && img.height() < 1200);
+    assert_eq!(img.width() * 3, img.height() * 4, "aspect ratio preserved");
+}
+
+#[test]
+fn default_oversize_audio_and_video_fall_back_to_resource_link() {
+    let tmp = TempDir::new().unwrap();
+    for (name, mime, kind) in [
+        ("note.mp3", "audio/mpeg", "audio"),
+        ("clip.mp4", "video/mp4", "video"),
+        ("report.pdf", "application/pdf", "file"),
+    ] {
+        let path = tmp.path().join(name);
+        fs::write(&path, vec![7u8; 100 * 1024]).unwrap();
+        let block = media_content_block(&path, name, mime, kind);
+        assert_eq!(block.block_type, "resource_link", "{name}");
+        assert_eq!(block.size, Some(100 * 1024), "{name}");
+        assert!(
+            serde_json::to_string(&block)
+                .unwrap()
+                .encode_utf16()
+                .count()
+                <= MAX_INLINE_BLOCK_JSON_CHARS,
+            "{name} fallback block itself fits"
+        );
+    }
 }
 
 #[test]

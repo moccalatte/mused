@@ -1,7 +1,7 @@
 # Testing evidence
 
 What has actually been exercised live, and what has not. Automated
-tests: `cargo test --workspace` (371 tests), plus `cargo fmt --check`
+tests: `cargo test --workspace` (373 tests), plus `cargo fmt --check`
 and `cargo clippy --workspace --all-targets -- -D warnings`, all green
 on Linux.
 
@@ -25,7 +25,7 @@ protocol is unversioned and can change without notice.
 | Approval watcher | A real Sentinel egress approval (HTTP POST, yellow) for the delegated session was auto-approved once and the request completed; the decision was written to `approvals.log`. |
 | Approvals poll / manual decide | A pending approval (smart-approve off) appeared in `muse_approvals`, was allowed once via `muse_approve`, and the task completed. |
 | Image generation | Generated image downloaded and verified (WebP, 1600×1600). |
-| ACP media render | Remote-client simulation over SSH (Windows cwd, client fs caps): image prompt returned an `agent_message_chunk` with a native ACP `image` content block (base64 WebP, 1600×1600, 379,962 bytes, magic bytes verified) instead of a markdown embed of an agent-host path. Visual render inside a desktop ACP UI not yet re-proven after this fix. |
+| ACP media render | Remote-client simulation over SSH (Windows cwd, client fs caps): image prompt returned a native ACP `image` block compressed to fit strict client block budgets (JPEG 512×512, 25,032 bytes, 33,426 serialized JSON chars vs a 64 KiB client bound; before compression a 379,962-byte WebP was a ~507 KB block and was replaced by an oversized-content marker). Also proven visually in a Troupe web UI (separate Chrome profile): the generated solar-panel image rendered inline at 512×384 with no oversized marker. |
 | Video assembly (not generation) | One delegated prompt had Muse assemble a 6 s kinetic-typography MP4 with code/FFmpeg on its VM (3 scenes, 1280×720, H.264, 30 fps, 180 frames, 88,340 bytes); downloaded via `mused download`, ffprobe-verified, and frames at 1/3/5 s checked readable. Turn took 30 s. |
 | Research / browser | Web research and a small browser task completed in one delegated prompt. |
 | Files | Upload then download round-trip, identical MD5. |
