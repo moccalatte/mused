@@ -1,7 +1,7 @@
 //! Live Muse subscription router, history-polling fallback, Sentinel egress
 //! approval watcher, and Markdown attachment renderer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +31,9 @@ use crate::context::{extract_upstream_token_usage, is_compaction_event};
 use crate::live_browser::{
     try_open_in_client_preview_panel, LiveBrowserBackend, LiveBrowserServer, TrackedBrowserTask,
 };
-use crate::local_fs::{ClientFsRequester, ClientTerminalRequester};
+use crate::local_fs::{
+    ClientFsRequester, ClientTerminalRequester, ConfinedWorkspaceFS, MAX_MEDIA_DELIVERY_BYTES,
+};
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallStreamFilter};
 use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
@@ -848,20 +850,253 @@ pub fn file_attachment_separator(emitted_visible: &str) -> &'static str {
     }
 }
 
-/// Incremental streaming filter that rewrites Markdown image links (`![alt](...)`)
-/// AND plain Markdown links (`[label](...)`) pointing to Muse VM workspace paths
-/// (`sandbox://workspace/...`, `/home/hatch/workspace/...`, or `workspace/...`,
-/// optionally angle-bracketed) into native ACP media content blocks. The file
-/// is downloaded to the agent host, then its bytes travel inline in the block
-/// so a client on another machine can render it.
+/// Prefixes that mark a plain-text mention of a Muse VM workspace file.
+/// Longest first so `sandbox://workspace/...` wins over the bare
+/// `workspace/...` inside it.
+const PLAIN_PATH_PREFIXES: [&str; 4] = [
+    "sandbox://workspace/",
+    "/home/hatch/workspace/",
+    "~/workspace/",
+    "workspace/",
+];
+
+/// Extensions a plain-text path mention may deliver. Anything else
+/// (directories, extensionless files, scripts, `.env`, ...) stays text:
+/// a bare mention is weak evidence the model meant an attachment, so
+/// only known media/document types trigger a download attempt.
+const PLAIN_PATH_EXTENSIONS: [&str; 19] = [
+    "mp4", "webm", "mov", "mp3", "wav", "png", "jpg", "jpeg", "webp", "gif", "pdf", "zip", "txt",
+    "md", "csv", "json", "docx", "xlsx", "pptx",
+];
+
+/// A plain mention longer than this is prose, not a path; emitting it
+/// as text also bounds how much a chunk-final candidate can hold back.
+const MAX_PLAIN_PATH_CHARS: usize = 4096;
+
+/// Whether a plain path mention may start after `prev`. Rejects
+/// mentions glued to a word or URL (`myworkspace/...`,
+/// `https://host/workspace/...` — the char before `workspace/` is
+/// alphanumeric or `/`), while allowing prose punctuation, quotes,
+/// backticks (inline code), and emphasis markers. `_`/`-` only count
+/// before a sigil prefix (`_~/workspace/...` italic, `-~/workspace/...`
+/// list item); before bare `workspace/` they mean an identifier or a
+/// hyphenated word.
+fn plain_boundary_ok(prev: Option<char>, prefix: &str) -> bool {
+    match prev {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some(c) => {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | '[' | '{' | '<' | '*' | '|' | '=' | ':' | ';' | ',' | '>'
+            ) || (matches!(c, '_' | '-') && prefix != "workspace/")
+        }
+    }
+}
+
+/// One plain-text VM workspace path mention found in a buffer.
+/// `token_end` is where path characters stop; `mention_end` additionally
+/// trims sentence punctuation (`.../clip.mp4.` mentions `clip.mp4` and
+/// leaves the full stop as prose).
+struct PlainCandidate {
+    start: usize,
+    token_end: usize,
+    mention_end: usize,
+    prefix: &'static str,
+}
+
+fn char_before(buf: &str, pos: usize, prev_char: Option<char>) -> Option<char> {
+    if pos == 0 {
+        prev_char
+    } else {
+        buf[..pos].chars().next_back()
+    }
+}
+
+/// Earliest plain path mention at or after `from`, if any. The mention
+/// body consumes path characters only, so whitespace, backticks,
+/// quotes, and brackets delimit it; a filename containing spaces is
+/// therefore not recognised as a plain mention (a Markdown link still
+/// works for those).
+fn find_plain_candidate(buf: &str, from: usize, prev_char: Option<char>) -> Option<PlainCandidate> {
+    let mut best: Option<PlainCandidate> = None;
+    for prefix in PLAIN_PATH_PREFIXES {
+        let mut search_from = from;
+        while let Some(rel) = buf[search_from..].find(prefix) {
+            let start = search_from + rel;
+            if best.as_ref().is_some_and(|b| start >= b.start) {
+                break;
+            }
+            if plain_boundary_ok(char_before(buf, start, prev_char), prefix) {
+                let body_start = start + prefix.len();
+                let mut token_end = body_start;
+                for (rel_idx, c) in buf[body_start..].char_indices() {
+                    if c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/' | '%' | '+') {
+                        token_end = body_start + rel_idx + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let mut mention_end = token_end;
+                while mention_end > body_start
+                    && matches!(buf[..mention_end].chars().next_back(), Some(c) if matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+                {
+                    mention_end -= 1;
+                }
+                best = Some(PlainCandidate {
+                    start,
+                    token_end,
+                    mention_end,
+                    prefix,
+                });
+                break;
+            }
+            search_from = start + prefix.len();
+        }
+    }
+    best
+}
+
+/// Validate a plain mention and return `(candidate, normalized)` where
+/// `candidate` is what [`extract_vm_workspace_target`] accepts and
+/// `normalized` is the dedup/download path. `None` for directories,
+/// unknown extensions, and traversal (`..` is rejected by
+/// [`normalize_remote_path`]).
+fn plain_mention_target(mention: &str, prefix: &str) -> Option<(String, String)> {
+    let remainder = mention.strip_prefix(prefix)?;
+    let leaf = remainder.rsplit('/').next().unwrap_or("");
+    let (stem, ext) = leaf.rsplit_once('.')?;
+    if stem.is_empty() || !PLAIN_PATH_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    let candidate = if prefix == "sandbox://workspace/" {
+        mention.to_string()
+    } else {
+        format!("workspace/{remainder}")
+    };
+    let normalized = normalize_remote_path(&candidate).ok()?;
+    Some((candidate, normalized))
+}
+
+/// Earliest fenced-code-block marker (``` at line start, up to
+/// indentation) at or after `from`. Plain mentions and Markdown links
+/// inside a fence are example text, not attachments.
+fn find_fence(buf: &str, from: usize, prev_char: Option<char>) -> Option<usize> {
+    let mut search_from = from;
+    while let Some(rel) = buf[search_from..].find("```") {
+        let start = search_from + rel;
+        let before = buf[..start].trim_end_matches([' ', '\t']);
+        let at_line_start = if before.is_empty() {
+            matches!(prev_char, None | Some('\n'))
+        } else {
+            before.ends_with('\n')
+        };
+        if at_line_start {
+            return Some(start);
+        }
+        search_from = start + 3;
+    }
+    None
+}
+
+/// Earliest Markdown token start at or after `from`: `[`, or `!`
+/// followed by `[` (or a chunk-final `!`, which may become `![`).
+/// Returns `(pos, is_image_syntax)`.
+fn find_markdown_start(buf: &str, from: usize) -> Option<(usize, bool)> {
+    for (rel_idx, c) in buf[from..].char_indices() {
+        match c {
+            '[' => return Some((from + rel_idx, false)),
+            '!' => {
+                let after = &buf[from + rel_idx + 1..];
+                if after.is_empty() || after.starts_with('[') {
+                    return Some((from + rel_idx, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Start of a chunk-final fragment that could still grow into a plain
+/// mention or a fence on the next chunk (`~/work`, `sandbox:/`,
+/// a line-start `` ` `` or `` `` ``), so it is held instead of emitted.
+/// Holding is always safe: if the next chunk disproves it, the text is
+/// emitted unchanged.
+fn trailing_partial_start(buf: &str, from: usize, prev_char: Option<char>) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for prefix in PLAIN_PATH_PREFIXES {
+        for k in 1..prefix.len() {
+            let suffix = &prefix[..k];
+            if buf.ends_with(suffix) {
+                let start = buf.len() - k;
+                if start >= from
+                    && plain_boundary_ok(char_before(buf, start, prev_char), prefix)
+                    && best.is_none_or(|b| start < b)
+                {
+                    best = Some(start);
+                }
+            }
+        }
+    }
+    let trailing_backticks = buf.chars().rev().take_while(|c| *c == '`').count();
+    if (1..=2).contains(&trailing_backticks) {
+        let start = buf.len() - trailing_backticks;
+        if start >= from
+            && matches!(
+                char_before(buf, start, prev_char),
+                None | Some('\n' | ' ' | '\t')
+            )
+            && best.is_none_or(|b| start < b)
+        {
+            best = Some(start);
+        }
+    }
+    best
+}
+
+/// Incremental streaming filter that rewrites Markdown image links (`![alt](...)`),
+/// plain Markdown links (`[label](...)`), and plain-text mentions of Muse VM
+/// workspace paths (`sandbox://workspace/...`, `/home/hatch/workspace/...`,
+/// `~/workspace/...`, or `workspace/...`, optionally angle-bracketed or in
+/// inline code) into native ACP media content blocks. The file is downloaded
+/// to the agent host, then its bytes travel inline in the block so a client
+/// on another machine can render it. Plain mentions exist because the model
+/// reliably names the file it built (`~/workspace/mused-test.mp4`) but does
+/// not reliably emit a sandbox Markdown link for it; a mention only delivers
+/// when the file actually downloads, otherwise the original text is kept
+/// verbatim (no error note — a mention is not an explicit link).
 ///
-/// Only holds potential partial `![...` or `[...` tokens until a newline, closing `)`,
-/// or stream flush so normal prose streams without delay.
+/// Only holds potential partial `![...`/`[...` tokens, plain-path
+/// candidates, and path/fence prefixes at a chunk boundary, so normal prose
+/// streams without delay. Limits: plain mentions cannot contain spaces;
+/// mentions inside fenced code blocks are skipped; a mention inside the
+/// label of an explicit non-VM Markdown link is not delivered.
 pub struct VmImageStreamFilter {
     held: String,
     pub rendered_inline_paths: HashSet<String>,
     downloaded_by_remote: HashMap<String, PathBuf>,
+    /// Plain mentions whose download already failed this turn; repeated
+    /// mentions stay text instead of retrying the download each time.
+    /// An explicit Markdown link to the same path still retries (and
+    /// reports the failure), because that is a deliberate reference.
+    plain_failed_paths: HashSet<String>,
+    /// Inside a ``` fenced code block (plain mentions/links are text).
+    in_fence: bool,
+    /// Last raw character before the current buffer, for boundary and
+    /// line-start checks when a token starts at buffer position 0
+    /// (held fragment or a chunk split inside a word).
+    prev_char: Option<char>,
+    /// Blocks already emitted per remote path, so a repeated reference to
+    /// the same file reuses them instead of re-delivering (and
+    /// re-prompting) — including a cached delivery failure.
+    emitted_by_remote: HashMap<String, Vec<ContentBlock>>,
     download_dir: PathBuf,
+    /// Client workspace for full-file media delivery, when the session
+    /// workspace lives on the ACP client machine. `None` (or a local
+    /// workspace) keeps the inline-preview-only behaviour.
+    media_fs: Option<Arc<ConfinedWorkspaceFS>>,
+    cancel: CancellationToken,
 }
 
 impl VmImageStreamFilter {
@@ -870,25 +1105,58 @@ impl VmImageStreamFilter {
             held: String::new(),
             rendered_inline_paths: HashSet::new(),
             downloaded_by_remote: HashMap::new(),
+            plain_failed_paths: HashSet::new(),
+            in_fence: false,
+            prev_char: None,
+            emitted_by_remote: HashMap::new(),
             download_dir,
+            media_fs: None,
+            cancel: CancellationToken::new(),
         }
     }
 
+    /// Enable full-file delivery into the client workspace for media
+    /// emitted during this turn (see [`media_delivery_blocks`]).
+    pub fn with_media_delivery(
+        mut self,
+        media_fs: Option<Arc<ConfinedWorkspaceFS>>,
+        cancel: CancellationToken,
+    ) -> Self {
+        self.media_fs = media_fs;
+        self.cancel = cancel;
+        self
+    }
+
+    /// Rewrite one VM workspace reference into delivery blocks.
+    /// Returns `(blocks, delivered)`. With `plain_original: Some(text)`
+    /// the reference was a plain-text mention: any failure returns the
+    /// original text verbatim with `delivered: false` and does not mark
+    /// the path rendered, instead of the explicit-link error note.
     async fn rewrite_vm_link(
         &mut self,
         is_image_syntax: bool,
         alt: &str,
         raw_target: &str,
         backend: &Arc<dyn MuseBackend>,
-    ) -> ContentBlock {
+        plain_original: Option<&str>,
+    ) -> (Vec<ContentBlock>, bool) {
         let bang = if is_image_syntax { "!" } else { "" };
         let Some(candidate) = extract_vm_workspace_target(raw_target) else {
-            return ContentBlock::new(format!("{bang}[{alt}]({raw_target})"));
+            return match plain_original {
+                Some(original) => (vec![ContentBlock::new(original.to_string())], false),
+                None => (
+                    vec![ContentBlock::new(format!("{bang}[{alt}]({raw_target})"))],
+                    false,
+                ),
+            };
         };
 
         let norm_remote = match normalize_remote_path(candidate) {
             Ok(p) => p,
             Err(e) => {
+                if let Some(original) = plain_original {
+                    return (vec![ContentBlock::new(original.to_string())], false);
+                }
                 let name = if alt.trim().is_empty() {
                     candidate
                         .rsplit('/')
@@ -898,9 +1166,12 @@ impl VmImageStreamFilter {
                 } else {
                     alt.trim()
                 };
-                return ContentBlock::new(format!(
-                    "`{name}` (`{candidate}` — not downloaded: {e})"
-                ));
+                return (
+                    vec![ContentBlock::new(format!(
+                        "`{name}` (`{candidate}` — not downloaded: {e})"
+                    ))],
+                    false,
+                );
             }
         };
 
@@ -921,24 +1192,44 @@ impl VmImageStreamFilter {
             "file"
         };
 
-        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote).cloned() {
+        if let Some(cached) = self.emitted_by_remote.get(&norm_remote).cloned() {
             self.rendered_inline_paths.insert(norm_remote);
-            return media_content_block(&existing_local, label, mime, kind);
+            return (cached, true);
+        }
+        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote).cloned() {
+            self.rendered_inline_paths.insert(norm_remote.clone());
+            let blocks = media_delivery_blocks(
+                self.media_fs.as_ref(),
+                &existing_local,
+                label,
+                mime,
+                kind,
+                self.cancel.clone(),
+            )
+            .await;
+            self.emitted_by_remote.insert(norm_remote, blocks.clone());
+            return (blocks, true);
         }
 
         let fname = safe_leaf_filename(&norm_remote);
         let _ = std::fs::create_dir_all(&self.download_dir);
         let dest = self.download_dir.join(&fname);
         if dest.parent() != Some(self.download_dir.as_path()) {
+            if let Some(original) = plain_original {
+                return (vec![ContentBlock::new(original.to_string())], false);
+            }
             self.rendered_inline_paths.insert(norm_remote.clone());
             let name = if alt.trim().is_empty() {
                 fname.as_str()
             } else {
                 alt.trim()
             };
-            return ContentBlock::new(format!(
-                "`{name}` (`{norm_remote}` — not downloaded: invalid destination filename)"
-            ));
+            return (
+                vec![ContentBlock::new(format!(
+                    "`{name}` (`{norm_remote}` — not downloaded: invalid destination filename)"
+                ))],
+                false,
+            );
         }
 
         match backend
@@ -949,26 +1240,64 @@ impl VmImageStreamFilter {
                 let abs = dest.canonicalize().unwrap_or(dest);
                 self.downloaded_by_remote
                     .insert(norm_remote.clone(), abs.clone());
-                self.rendered_inline_paths.insert(norm_remote);
-                media_content_block(&abs, label, mime, kind)
+                self.rendered_inline_paths.insert(norm_remote.clone());
+                let blocks = media_delivery_blocks(
+                    self.media_fs.as_ref(),
+                    &abs,
+                    label,
+                    mime,
+                    kind,
+                    self.cancel.clone(),
+                )
+                .await;
+                self.emitted_by_remote.insert(norm_remote, blocks.clone());
+                (blocks, true)
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&dest);
+                if let Some(original) = plain_original {
+                    return (vec![ContentBlock::new(original.to_string())], false);
+                }
                 self.rendered_inline_paths.insert(norm_remote.clone());
                 let name = if alt.trim().is_empty() {
                     fname.as_str()
                 } else {
                     alt.trim()
                 };
-                ContentBlock::new(format!("`{name}` (`{norm_remote}` — not downloaded: {e})"))
+                (
+                    vec![ContentBlock::new(format!(
+                        "`{name}` (`{norm_remote}` — not downloaded: {e})"
+                    ))],
+                    false,
+                )
             }
         }
     }
 
     /// Feed a streamed text chunk and return content blocks: text runs
-    /// plus one media block per completed VM workspace link reference.
+    /// plus one media block per completed VM workspace link or plain
+    /// path mention.
     pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> Vec<ContentBlock> {
         if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.feed_inner(chunk, backend, false).await
+    }
+
+    /// Flush at end of stream. Async because a held plain mention at
+    /// the very end of the message (no trailing delimiter) still has
+    /// to download and deliver; incomplete Markdown stays text.
+    pub async fn flush(&mut self, backend: &Arc<dyn MuseBackend>) -> Vec<ContentBlock> {
+        self.feed_inner("", backend, true).await
+    }
+
+    async fn feed_inner(
+        &mut self,
+        chunk: &str,
+        backend: &Arc<dyn MuseBackend>,
+        is_final: bool,
+    ) -> Vec<ContentBlock> {
+        if chunk.is_empty() && self.held.is_empty() {
             return Vec::new();
         }
         let mut buf = std::mem::take(&mut self.held);
@@ -977,29 +1306,103 @@ impl VmImageStreamFilter {
         let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut out = String::with_capacity(buf.len());
         let mut cursor = 0usize;
+        let mut held_start: Option<usize> = None;
 
         while cursor < buf.len() {
-            let rest = &buf[cursor..];
-            let next_bang = rest.find('!');
-            let next_lbrack = rest.find('[');
-            let (rel_start, is_image_syntax) = match (next_bang, next_lbrack) {
-                (None, None) => {
-                    out.push_str(rest);
+            // Earliest of: Markdown token, plain path mention, fence.
+            // A Markdown token always precedes the path inside its own
+            // target, so explicit links are never double-handled as
+            // plain mentions.
+            let markdown = find_markdown_start(&buf, cursor);
+            let plain = find_plain_candidate(&buf, cursor, self.prev_char);
+            let fence = find_fence(&buf, cursor, self.prev_char);
+            let next_pos = [
+                markdown.map(|(pos, _)| pos),
+                plain.as_ref().map(|c| c.start),
+                fence,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+
+            let Some(pos) = next_pos else {
+                if !is_final {
+                    if let Some(hold) = trailing_partial_start(&buf, cursor, self.prev_char) {
+                        out.push_str(&buf[cursor..hold]);
+                        held_start = Some(hold);
+                        break;
+                    }
+                }
+                out.push_str(&buf[cursor..]);
+                break;
+            };
+            out.push_str(&buf[cursor..pos]);
+
+            if fence == Some(pos) {
+                out.push_str("```");
+                self.in_fence = !self.in_fence;
+                cursor = pos + 3;
+                continue;
+            }
+
+            if let Some(cand) = plain.filter(|c| c.start == pos) {
+                // A candidate running to the chunk end may still grow
+                // (`a.mp` + `4`, `a.mp4` + `.bak`): hold it whole so
+                // the text is never mangled by a split. At flush the
+                // stream end itself is the delimiter.
+                if cand.token_end == buf.len()
+                    && !is_final
+                    && cand.token_end - cand.start <= MAX_PLAIN_PATH_CHARS
+                {
+                    held_start = Some(cand.start);
                     break;
                 }
-                (Some(b), Some(l)) if b < l => (b, true),
-                (Some(b), None) => (b, true),
-                (_, Some(l)) => (l, false),
-            };
+                let mention = buf[cand.start..cand.mention_end].to_string();
+                cursor = cand.mention_end;
+                if self.in_fence || cand.token_end - cand.start > MAX_PLAIN_PATH_CHARS {
+                    out.push_str(&mention);
+                    continue;
+                }
+                let Some((candidate, normalized)) = plain_mention_target(&mention, cand.prefix)
+                else {
+                    out.push_str(&mention);
+                    continue;
+                };
+                // Already delivered (or already failed) this turn:
+                // a repeated mention is prose, not another attachment.
+                if self.rendered_inline_paths.contains(&normalized)
+                    || self.emitted_by_remote.contains_key(&normalized)
+                    || self.plain_failed_paths.contains(&normalized)
+                {
+                    out.push_str(&mention);
+                    continue;
+                }
+                let (rewritten, delivered) = self
+                    .rewrite_vm_link(false, "", &candidate, backend, Some(&mention))
+                    .await;
+                if delivered {
+                    if !out.is_empty() {
+                        blocks.push(ContentBlock::new(std::mem::take(&mut out)));
+                    }
+                    blocks.extend(rewritten);
+                } else {
+                    self.plain_failed_paths.insert(normalized);
+                    out.push_str(&mention);
+                }
+                continue;
+            }
 
-            out.push_str(&rest[..rel_start]);
-            let token_start = cursor + rel_start;
-
+            // Markdown token.
+            let (token_start, is_image_syntax) = markdown.expect("next token is markdown");
             let alt_start = if is_image_syntax {
                 let after_bang = &buf[token_start + 1..];
                 if after_bang.is_empty() {
                     // Trailing '!' could start `![` on the next chunk.
-                    self.held.push_str(&buf[token_start..]);
+                    if is_final {
+                        out.push_str(&buf[token_start..]);
+                    } else {
+                        held_start = Some(token_start);
+                    }
                     break;
                 }
                 if !after_bang.starts_with('[') {
@@ -1013,6 +1416,13 @@ impl VmImageStreamFilter {
             };
 
             let prefix = &buf[token_start..alt_start];
+            if self.in_fence {
+                // Example link inside a code block: emit the opener and
+                // let the label/target scan as (fenced) plain text.
+                out.push_str(prefix);
+                cursor = alt_start;
+                continue;
+            }
             let alt_slice = &buf[alt_start..];
             let nl_pos = alt_slice.find('\n');
             let close_bracket_pos = alt_slice.find(']');
@@ -1037,7 +1447,11 @@ impl VmImageStreamFilter {
                     continue;
                 }
                 (None, None) => {
-                    self.held.push_str(&buf[token_start..]);
+                    if is_final {
+                        out.push_str(&buf[token_start..]);
+                    } else {
+                        held_start = Some(token_start);
+                    }
                     break;
                 }
                 (Some(cb), Some(nl)) if nl < cb => {
@@ -1050,12 +1464,19 @@ impl VmImageStreamFilter {
                     let after_bracket = &buf[alt_end + 1..];
                     if after_bracket.is_empty() {
                         // Trailing `[alt]` / `![alt]` — could be followed by `(` on next chunk.
-                        self.held.push_str(&buf[token_start..]);
+                        if is_final {
+                            out.push_str(&buf[token_start..]);
+                        } else {
+                            held_start = Some(token_start);
+                        }
                         break;
                     }
                     if !after_bracket.starts_with('(') {
-                        out.push_str(&buf[token_start..alt_end + 1]);
-                        cursor = alt_end + 1;
+                        // Not a link: emit only the opener so a plain
+                        // path mention inside the brackets still
+                        // delivers (`[~/workspace/clip.mp4]`).
+                        out.push_str(prefix);
+                        cursor = alt_start;
                         continue;
                     }
 
@@ -1072,7 +1493,11 @@ impl VmImageStreamFilter {
                             continue;
                         }
                         (None, None) => {
-                            self.held.push_str(&buf[token_start..]);
+                            if is_final {
+                                out.push_str(&buf[token_start..]);
+                            } else {
+                                held_start = Some(token_start);
+                            }
                             break;
                         }
                         (Some(cp), Some(nl)) if nl < cp => {
@@ -1084,16 +1509,16 @@ impl VmImageStreamFilter {
                             let target_end = target_start + cp;
                             let alt = buf[alt_start..alt_end].to_string();
                             let raw_target = buf[target_start..target_end].to_string();
-                            let rewritten = self
-                                .rewrite_vm_link(is_image_syntax, &alt, &raw_target, backend)
+                            let (rewritten, _delivered) = self
+                                .rewrite_vm_link(is_image_syntax, &alt, &raw_target, backend, None)
                                 .await;
-                            if rewritten.is_text() {
-                                out.push_str(&rewritten.text);
+                            if rewritten.len() == 1 && rewritten[0].is_text() {
+                                out.push_str(&rewritten[0].text);
                             } else {
                                 if !out.is_empty() {
                                     blocks.push(ContentBlock::new(std::mem::take(&mut out)));
                                 }
-                                blocks.push(rewritten);
+                                blocks.extend(rewritten);
                             }
                             cursor = target_end + 1;
                         }
@@ -1102,20 +1527,26 @@ impl VmImageStreamFilter {
             }
         }
 
+        // Remember the raw character before whatever comes next, for
+        // boundary/line-start checks at buffer position 0.
+        match held_start {
+            Some(hold) => {
+                if hold > 0 {
+                    self.prev_char = buf[..hold].chars().next_back();
+                }
+                self.held = buf[hold..].to_string();
+            }
+            None => {
+                self.held.clear();
+                if let Some(last) = buf.chars().next_back() {
+                    self.prev_char = Some(last);
+                }
+            }
+        }
         if !out.is_empty() {
             blocks.push(ContentBlock::new(out));
         }
         blocks
-    }
-
-    /// Flush any incomplete trailing fragment at the end of a stream.
-    pub fn flush(&mut self) -> Vec<ContentBlock> {
-        let held = std::mem::take(&mut self.held);
-        if held.is_empty() {
-            Vec::new()
-        } else {
-            vec![ContentBlock::new(held)]
-        }
     }
 }
 
@@ -1185,19 +1616,81 @@ fn file_uri(path: &Path) -> String {
         .unwrap_or_else(|_| format!("file://{}", abs.display()))
 }
 
-/// Re-encode an oversize raster image as JPEG, shrinking until the decoded
-/// JPEG fits `cap`. PNG/JPEG/WebP/GIF/BMP decode is compiled in; other
-/// formats return `None` and the caller falls back to a `resource_link`.
-/// Aspect ratio is preserved and the image is never upscaled. Animated
-/// images degrade to their first frame, which is preferable to a client
-/// replacing the whole block with an oversized-content marker.
-fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
+/// Re-encode an oversize raster image so the decoded payload fits `cap`,
+/// spending as much of the budget as possible on sharpness. Returns the
+/// bytes and their MIME type.
+///
+/// The old fixed (dimension, quality) ladder stopped at the first step
+/// that fit, leaving much of the budget unused (live: a 512px/25 KB
+/// preview inside a ~39 KB raw budget — blurry on zoom). Now each
+/// dimension step binary-searches the highest JPEG quality that fits,
+/// and a step is accepted only when that quality clears a floor;
+/// otherwise the next smaller dimension usually looks better than a
+/// larger, heavily artifacted one.
+///
+/// Flat graphics (screenshots, diagrams, text) are the exception JPEG
+/// handles worst and lossless WebP handles best: the `image` crate's
+/// WebP encoder is lossless-only, useless for photos but razor-sharp
+/// for few-colour images, so it is tried once at the largest step when
+/// a colour sample says the image is flat (or it has alpha, which JPEG
+/// would composite away).
+///
+/// PNG/JPEG/WebP/GIF/BMP decode is compiled in; other formats return
+/// `None` and the caller falls back to a `resource_link`. Aspect ratio
+/// is preserved, the image is never upscaled, and animated images
+/// degrade to their first frame.
+fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<(Vec<u8>, &'static str)> {
     use std::io::Cursor;
 
     if cap == 0 {
         return None;
     }
     let img = image::load_from_memory(bytes).ok()?;
+    let orig_max_dim = img.width().max(img.height());
+    // Largest preview dimension worth sending inline; the full file is
+    // delivered separately when the workspace is on the client.
+    let start_dim = orig_max_dim.min(1024);
+    let mut dims: Vec<u32> = vec![start_dim];
+    for dim in [896u32, 768, 640, 512, 448, 384, 320, 256, 192, 128] {
+        if dim < start_dim {
+            dims.push(dim);
+        }
+    }
+
+    let scale_to = |src: &image::DynamicImage, max_dim: u32| -> image::DynamicImage {
+        if src.width() > max_dim || src.height() > max_dim {
+            src.thumbnail(max_dim, max_dim)
+        } else {
+            src.clone()
+        }
+    };
+
+    // Lossless WebP attempt for flat/alpha images at the largest step.
+    if img.color().has_alpha() || looks_flat(&scale_to(&img, start_dim)) {
+        let scaled = scale_to(&img, start_dim);
+        let mut buf = Vec::new();
+        let encoded = if scaled.color().has_alpha() {
+            let rgba = scaled.to_rgba8();
+            image::codecs::webp::WebPEncoder::new_lossless(Cursor::new(&mut buf)).encode(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+        } else {
+            let rgb = scaled.to_rgb8();
+            image::codecs::webp::WebPEncoder::new_lossless(Cursor::new(&mut buf)).encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+        };
+        if encoded.is_ok() && buf.len() <= cap {
+            return Some((buf, "image/webp"));
+        }
+    }
+
     // JPEG has no alpha channel. Composite transparent pixels over white
     // instead of letting them turn black during conversion.
     let img = if img.color().has_alpha() {
@@ -1215,40 +1708,82 @@ fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
         img
     };
 
-    // Start at a size that still looks like an image in a chat transcript,
-    // then trade dimensions/quality down until the base64 payload can fit
-    // the strictest known client block budget. Detailed 1600x1600 generated
-    // images normally land in the 640-896px steps; the smaller steps are a
-    // fail-safe for noisy screenshots and photos.
-    for (max_dim, quality) in [
-        (1024u32, 76u8),
-        (896, 72),
-        (768, 70),
-        (640, 68),
-        (512, 66),
-        (448, 62),
-        (384, 58),
-        (320, 54),
-        (256, 50),
-        (192, 45),
-        (128, 40),
-    ] {
-        let scaled = if img.width() > max_dim || img.height() > max_dim {
-            img.thumbnail(max_dim, max_dim)
-        } else {
-            img.clone()
-        };
+    let encode_jpeg = |scaled: &image::DynamicImage, quality: u8| -> Option<Vec<u8>> {
         let mut buf = Vec::new();
         let mut encoder =
             image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut buf), quality);
-        if encoder.encode_image(&scaled).is_err() {
-            return None;
+        encoder.encode_image(scaled).ok()?;
+        Some(buf)
+    };
+
+    // Accept a dimension step when its best fitting quality is at least
+    // this; below it, a smaller dimension at higher quality reads
+    // sharper. The last steps accept whatever fits.
+    const QUALITY_FLOOR: u8 = 55;
+    let mut fallback: Option<Vec<u8>> = None;
+    for (idx, max_dim) in dims.iter().enumerate() {
+        let scaled = scale_to(&img, *max_dim);
+        // Binary-search the highest quality in [30, 92] that fits.
+        let (mut lo, mut hi) = (30u8, 92u8);
+        let mut best: Option<(u8, Vec<u8>)> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let buf = encode_jpeg(&scaled, mid)?;
+            if buf.len() <= cap {
+                best = Some((mid, buf));
+                if mid == 92 {
+                    break;
+                }
+                lo = mid + 1;
+            } else {
+                if mid == 30 {
+                    break;
+                }
+                hi = mid - 1;
+            }
         }
-        if buf.len() <= cap {
-            return Some(buf);
+        let Some((quality, buf)) = best else {
+            continue;
+        };
+        let is_last = idx + 1 == dims.len();
+        if quality >= QUALITY_FLOOR || *max_dim <= 384 || is_last {
+            return Some((buf, "image/jpeg"));
+        }
+        // Remember the largest-dimension fit in case smaller steps
+        // somehow fail to encode.
+        if fallback.is_none() {
+            fallback = Some(buf);
         }
     }
-    None
+    fallback.map(|buf| (buf, "image/jpeg"))
+}
+
+/// Cheap flatness probe: sample a grid of pixels and check whether most
+/// samples repeat a colour. Screenshots/diagrams/text repeat heavily;
+/// photos and noise almost never do. Gates the lossless-WebP attempt so
+/// photos don't pay its encode cost for a payload that cannot fit.
+fn looks_flat(img: &image::DynamicImage) -> bool {
+    let rgb = img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 64).max(1);
+    let mut seen = HashSet::new();
+    let mut samples = 0usize;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let p = rgb.get_pixel(x, y);
+            seen.insert([p[0], p[1], p[2]]);
+            samples += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    samples > 0 && seen.len() * 2 < samples
 }
 
 fn serialized_block_chars(block: &ContentBlock) -> usize {
@@ -1349,10 +1884,10 @@ fn media_content_block_inner(
             }
         }
         let raw_cap = raw_cap_for_serialized_cap(cap, 128);
-        if let Some(encoded) = reencode_image_under_cap(&bytes, raw_cap) {
+        if let Some((encoded, encoded_mime)) = reencode_image_under_cap(&bytes, raw_cap) {
             let block = ContentBlock::image(
                 base64::engine::general_purpose::STANDARD.encode(&encoded),
-                "image/jpeg",
+                encoded_mime,
             );
             if serialized_block_chars(&block) <= cap {
                 return block;
@@ -1380,14 +1915,179 @@ fn media_content_block_inner(
     ContentBlock::resource_link(file_uri(path), display_name, Some(mime), Some(size))
 }
 
-/// Content blocks for structured reply resources that were not already
-/// rendered inline: one block per attachment, in order. Undownloaded
-/// resources degrade to a plain-text note (never a dead chip).
-pub fn attachment_content_blocks(
+/// `file://` URI for a path on the ACP client machine (forward slashes,
+/// Windows drive or POSIX). Each segment is percent-encoded so spaces,
+/// `#`, `?`, and non-ASCII names survive; clients decode the URI back
+/// to the local path (Troupe: `file:///C:/Users/...` → `C:/Users/...`).
+pub fn client_file_uri(client_path: &str) -> String {
+    fn encode_segment(segment: &str, out: &mut String) {
+        for byte in segment.bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'@'
+                | b':' => out.push(byte as char),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+    }
+    let unified = client_path.replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !unified.starts_with('/') {
+        // Windows drive path: file:///C:/...
+        uri.push('/');
+    }
+    for (idx, segment) in unified.split('/').enumerate() {
+        if idx > 0 {
+            uri.push('/');
+        }
+        encode_segment(segment, &mut uri);
+    }
+    uri
+}
+
+/// Content blocks for one generated media file during an active turn,
+/// delivering the full file into the client workspace when that
+/// workspace lives on the client machine.
+///
+/// On successful delivery the blocks are a `resource_link` to the
+/// client-side copy plus a one-line text note with its path. No inline
+/// preview is sent alongside: Troupe renders an image/video
+/// `resource_link` with a local `file://` URI full-resolution inline,
+/// so a preview would show the same picture twice (once blurry), and
+/// other clients still get a clickable link to the real file.
+///
+/// When delivery is impossible (local workspace, no capability,
+/// permission denied, oversize), this is exactly the old behaviour —
+/// the inline preview from [`media_content_block`] — plus, for a
+/// remote workspace, an honest note saying where the full file is and
+/// why it did not travel. History replay deliberately does not call
+/// this: re-delivering full files on every replay would re-prompt and
+/// re-write for no benefit; the preview is enough there.
+pub async fn media_delivery_blocks(
+    fs: Option<&Arc<ConfinedWorkspaceFS>>,
+    path: &Path,
+    name: &str,
+    mime_type: &str,
+    kind: &str,
+    cancel: CancellationToken,
+) -> Vec<ContentBlock> {
+    let Some(fs) = fs.filter(|fs| fs.is_remote()) else {
+        return vec![media_content_block(path, name, mime_type, kind)];
+    };
+
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_MEDIA_DELIVERY_BYTES as u64 {
+        return vec![
+            media_content_block(path, name, mime_type, kind),
+            ContentBlock::new(format!(
+                "\nFull file not copied to your workspace: {size} bytes exceeds the {} MiB delivery limit. It remains on the agent host at {}.",
+                MAX_MEDIA_DELIVERY_BYTES / (1024 * 1024),
+                path.display()
+            )),
+        ];
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        // Missing/unreadable: the preview path already degrades to a
+        // resource_link with the display name.
+        return vec![media_content_block(path, name, mime_type, kind)];
+    };
+    // The delivered file name comes from the actual file, not the
+    // display label (which may be alt text like "Solar panel 3D").
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| safe_leaf_filename(name));
+
+    match fs.deliver_media_file(&file_name, &bytes, cancel).await {
+        Ok(Some(client_path)) => {
+            let leaf = client_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file_name)
+                .to_string();
+            let mime = sniff_image_mime(&bytes)
+                .map(str::to_string)
+                .filter(|_| {
+                    kind.trim().eq_ignore_ascii_case("image") || mime_type.starts_with("image/")
+                })
+                .unwrap_or_else(|| {
+                    let declared = mime_type.trim().to_ascii_lowercase();
+                    if declared.is_empty() {
+                        mused_core::media::guess_mime_type(&leaf).to_string()
+                    } else {
+                        declared
+                    }
+                });
+            let mut link = ContentBlock::resource_link(
+                client_file_uri(&client_path),
+                leaf.clone(),
+                Some(mime),
+                Some(bytes.len() as u64),
+            );
+            // Internal placeholder for transcript accounting; never serialized.
+            link.text = format!("[{leaf}]");
+            vec![
+                link,
+                ContentBlock::new(format!(
+                    "\nFile penuh: {client_path} ({} bytes)",
+                    bytes.len()
+                )),
+            ]
+        }
+        _ => {
+            let hint = if !fs.supports_client_terminal() && !fs.supports_client_write() {
+                "the client exposes neither fs/write_text_file nor terminal access"
+            } else if !fs.supports_client_terminal() {
+                "binary delivery needs the client terminal capability (enable allowTerminal for this agent in the ACP client)"
+            } else {
+                "permission was denied or the client write failed"
+            };
+            vec![
+                media_content_block(path, name, mime_type, kind),
+                ContentBlock::new(format!(
+                    "\nFull file not copied to your workspace ({hint}). It remains on the agent host at {}.",
+                    path.display()
+                )),
+            ]
+        }
+    }
+}
+
+/// One structured reply resource, classified for block rendering.
+enum AttachmentItem {
+    /// Undownloaded resource: plain-text note, never a dead chip.
+    Note(ContentBlock),
+    Media {
+        path: PathBuf,
+        name: String,
+        mime: String,
+        kind: String,
+    },
+}
+
+fn attachment_items(
     resources: &[Value],
     rendered_inline_paths: &HashSet<String>,
-) -> Vec<ContentBlock> {
-    let mut blocks = Vec::new();
+) -> Vec<AttachmentItem> {
+    let mut items = Vec::new();
     for res in resources {
         if let Some(raw_remote) = res.get("remote_path").and_then(|v| v.as_str()) {
             let norm =
@@ -1415,9 +2115,9 @@ pub fn attachment_content_blocks(
                     .or_else(|| res.get("error"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("not downloaded");
-                blocks.push(ContentBlock::new(format!(
+                items.push(AttachmentItem::Note(ContentBlock::new(format!(
                     "\n\n- `{name}` (`{remote_path}`) — {reason}"
-                )));
+                ))));
             }
             continue;
         }
@@ -1432,11 +2132,428 @@ pub fn attachment_content_blocks(
                     .unwrap_or("attachment")
                     .to_string()
             });
-        let mime = res.get("mime_type").and_then(|v| v.as_str()).unwrap_or("");
-        let kind = res.get("kind").and_then(|v| v.as_str()).unwrap_or("file");
-        blocks.push(media_content_block(&lp, &name, mime, kind));
+        let mime = res
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = res
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("file")
+            .to_string();
+        items.push(AttachmentItem::Media {
+            path: lp,
+            name,
+            mime,
+            kind,
+        });
+    }
+    items
+}
+
+/// Content blocks for structured reply resources that were not already
+/// rendered inline: one block per attachment, in order. Undownloaded
+/// resources degrade to a plain-text note (never a dead chip).
+pub fn attachment_content_blocks(
+    resources: &[Value],
+    rendered_inline_paths: &HashSet<String>,
+) -> Vec<ContentBlock> {
+    attachment_items(resources, rendered_inline_paths)
+        .into_iter()
+        .map(|item| match item {
+            AttachmentItem::Note(block) => block,
+            AttachmentItem::Media {
+                path,
+                name,
+                mime,
+                kind,
+            } => media_content_block(&path, &name, &mime, &kind),
+        })
+        .collect()
+}
+
+/// [`attachment_content_blocks`] with full-file delivery into a
+/// client-side workspace (see [`media_delivery_blocks`]). Attachments
+/// are delivered sequentially so permission prompts never stack.
+pub async fn attachment_content_blocks_with_delivery(
+    resources: &[Value],
+    rendered_inline_paths: &HashSet<String>,
+    fs: Option<&Arc<ConfinedWorkspaceFS>>,
+    cancel: CancellationToken,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    for item in attachment_items(resources, rendered_inline_paths) {
+        match item {
+            AttachmentItem::Note(block) => blocks.push(block),
+            AttachmentItem::Media {
+                path,
+                name,
+                mime,
+                kind,
+            } => {
+                blocks.extend(
+                    media_delivery_blocks(fs, &path, &name, &mime, &kind, cancel.clone()).await,
+                );
+            }
+        }
     }
     blocks
+}
+
+// ---------------------------------------------------------------------------
+// VM workspace snapshot-diff delivery
+// ---------------------------------------------------------------------------
+
+/// Most files one turn's snapshot-diff delivers. Bounds the damage when
+/// a turn (or a concurrent process sharing the VM workspace) churns
+/// many deliverable files at once; the rest stay on the VM.
+const MAX_SNAPSHOT_DELIVERY_FILES: usize = 5;
+
+/// Per-directory `fs.list` budget for a snapshot. The backend RPC
+/// already times out at 30 s; a snapshot is best-effort bookkeeping
+/// around the turn, so it must never hold the turn hostage that long.
+const SNAPSHOT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One directory listing: normalized remote path -> size in bytes
+/// (`None` when the API omits the size for that entry).
+type FsListSnapshot = HashMap<String, Option<u64>>;
+
+/// Baseline (or post-turn) listings of the VM workspace directories a
+/// snapshot watches. Only directories whose listing is trustworthy are
+/// kept: a directory that failed to list for a reason other than "does
+/// not exist" is absent, so it can never produce a diff — without a
+/// baseline, every pre-existing file would look brand new.
+#[derive(Default)]
+struct VmWorkspaceSnapshot {
+    dirs: Vec<(String, FsListSnapshot)>,
+}
+
+/// Directories watched per turn: the VM workspace root (where the
+/// model drops assembled files, e.g. `workspace/vid-hijau-r3.mp4`)
+/// plus this session's scratch directory (the isolation preamble
+/// points the model at `workspace/sessions/<id>/`). Listings are one
+/// level deep, so files nested in other subdirectories are not seen.
+fn snapshot_dirs(muse_session_id: &str) -> Vec<String> {
+    let mut dirs = vec!["workspace".to_string()];
+    // Same sanitization as the session-isolation preamble, so we watch
+    // the directory the model was actually told to use.
+    let safe_sid: String = muse_session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if !safe_sid.is_empty() {
+        dirs.push(format!("workspace/sessions/{safe_sid}"));
+    }
+    dirs
+}
+
+/// Whether an `fs.list` failure just means the directory does not
+/// exist (yet). That is a trustworthy empty listing — a scratch
+/// directory created during the turn must still diff — unlike a
+/// transport/auth failure, which says nothing about the contents.
+fn fs_list_not_found(err: &MusedError) -> bool {
+    if matches!(err, MusedError::Gateway { status: 404, .. }) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not found")
+        || msg.contains("no such")
+        || msg.contains("does not exist")
+        || msg.contains("enoent")
+}
+
+/// Resolve one `fs.list` entry name/path to a normalized remote path
+/// confined to the listed directory. Entries may carry a bare leaf
+/// name, a path relative to the listed directory, or a full
+/// `workspace/...` (or `sandbox://` / `~/` / `/home/hatch/`) path;
+/// anything pointing outside the listed directory is rejected.
+fn fs_list_entry_path(dir: &str, raw: &str) -> Option<String> {
+    let mut raw = raw.trim().trim_end_matches('/');
+    for prefix in ["sandbox://", "~/", "/home/hatch/"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            raw = rest;
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if raw.starts_with("workspace/") || raw == "workspace" {
+        raw.to_string()
+    } else if raw.starts_with('/')
+        || raw.contains("://")
+        || (raw.len() > 2 && raw.as_bytes()[1] == b':')
+    {
+        // Absolute or URL-shaped path outside the VM workspace.
+        return None;
+    } else if format!("workspace/{raw}").starts_with(&format!("{dir}/")) {
+        // Relative to the workspace root, already inside `dir`
+        // (e.g. `sessions/<id>/clip.mp4` from the scratch listing,
+        // or any relative entry from the `workspace` listing).
+        format!("workspace/{raw}")
+    } else {
+        format!("{dir}/{raw}")
+    };
+    let normalized = normalize_remote_path(&candidate).ok()?;
+    normalized
+        .starts_with(&format!("{dir}/"))
+        .then_some(normalized)
+}
+
+/// Parse an `fs.list` response into a path -> size map. The shape is
+/// the one the CLI formatter (`format_files_text`) and the `/files`
+/// slash command already rely on: the payload is an array, or an
+/// object holding one under `entries` / `files` / `items`; each entry
+/// names itself via `path` or `name`, marks directories via
+/// `type: "dir"` or `is_dir: true`, and reports `size` in bytes.
+/// `None` when no entry array is recognizable — an unknown shape is
+/// not an empty directory.
+fn parse_fs_list(dir: &str, data: &Value) -> Option<FsListSnapshot> {
+    let items = data.as_array().or_else(|| {
+        ["entries", "files", "items"]
+            .iter()
+            .find_map(|key| data.get(key).and_then(|v| v.as_array()))
+    })?;
+    let mut map = FsListSnapshot::new();
+    for item in items {
+        let is_dir = item.get("is_dir").and_then(|v| v.as_bool()) == Some(true)
+            || matches!(
+                item.get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("dir" | "directory" | "folder")
+            );
+        if is_dir {
+            continue;
+        }
+        let Some(raw) = item
+            .get("path")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let Some(path) = fs_list_entry_path(dir, raw) else {
+            continue;
+        };
+        let size = ["size", "size_bytes"].iter().find_map(|key| {
+            item.get(key).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            })
+        });
+        map.insert(path, size);
+    }
+    Some(map)
+}
+
+/// List one VM directory for a snapshot. `Some` is a trustworthy
+/// listing (a not-found directory lists as empty); `None` means the
+/// listing failed or was unrecognizable and the directory must not
+/// diff. Failures are logged and swallowed: a snapshot never fails
+/// the turn.
+async fn list_vm_dir(
+    backend: &Arc<dyn MuseBackend>,
+    dir: &str,
+    cancel: &CancellationToken,
+) -> Option<FsListSnapshot> {
+    let body = json!({ "path": dir });
+    let call = backend.call_json("fs.list", None, Some(&body), None, None);
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(SNAPSHOT_LIST_TIMEOUT, call) => res,
+    };
+    match result {
+        Ok(Ok(data)) => match parse_fs_list(dir, &data) {
+            Some(map) => Some(map),
+            None => {
+                tracing::warn!("fs.list snapshot of {dir}: unrecognized response shape, skipping");
+                None
+            }
+        },
+        Ok(Err(err)) if fs_list_not_found(&err) => Some(FsListSnapshot::new()),
+        Ok(Err(err)) => {
+            tracing::warn!("fs.list snapshot of {dir} failed, skipping: {err}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("fs.list snapshot of {dir} timed out, skipping");
+            None
+        }
+    }
+}
+
+/// Snapshot every directory in `dirs` concurrently, keeping only the
+/// trustworthy listings.
+async fn snapshot_vm_workspace(
+    backend: &Arc<dyn MuseBackend>,
+    dirs: &[String],
+    cancel: &CancellationToken,
+) -> VmWorkspaceSnapshot {
+    let listings = futures_util::future::join_all(
+        dirs.iter()
+            .map(|dir| async move { (dir.clone(), list_vm_dir(backend, dir, cancel).await) }),
+    )
+    .await;
+    VmWorkspaceSnapshot {
+        dirs: listings
+            .into_iter()
+            .filter_map(|(dir, map)| map.map(|m| (dir, m)))
+            .collect(),
+    }
+}
+
+/// Whether a changed VM file is worth delivering unprompted: a known
+/// media/document extension (the same list a plain-text path mention
+/// may deliver), no dotfile path segment, and non-empty (a zero-byte
+/// file is a placeholder or a write still in flight).
+fn is_snapshot_deliverable(path: &str, size: Option<u64>) -> bool {
+    if size == Some(0) {
+        return false;
+    }
+    if path.split('/').any(|seg| seg.starts_with('.')) {
+        return false;
+    }
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    match leaf.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty() && PLAIN_PATH_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+        }
+        None => false,
+    }
+}
+
+/// Files that are new or changed size between the baseline and the
+/// post-turn snapshot, deliverable-filtered and sorted by path.
+/// A directory missing from either snapshot does not diff. A file
+/// rewritten with the exact same size is invisible here (the listing
+/// carries no mtime we can rely on); an unchanged file never
+/// re-delivers on the next turn because it is in that turn's baseline.
+fn snapshot_new_files(
+    before: &VmWorkspaceSnapshot,
+    after: &VmWorkspaceSnapshot,
+) -> Vec<(String, Option<u64>)> {
+    let after_by_dir: HashMap<&str, &FsListSnapshot> = after
+        .dirs
+        .iter()
+        .map(|(dir, map)| (dir.as_str(), map))
+        .collect();
+    let mut changed: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    for (dir, before_map) in &before.dirs {
+        let Some(after_map) = after_by_dir.get(dir.as_str()) else {
+            continue;
+        };
+        for (path, size) in after_map.iter() {
+            if before_map.get(path) != Some(size) && is_snapshot_deliverable(path, *size) {
+                changed.insert(path.clone(), *size);
+            }
+        }
+    }
+    changed.into_iter().collect()
+}
+
+/// Deterministic end-of-turn delivery for files the model built on
+/// the VM but never referenced — no attachment, no sandbox link, not
+/// even a path mention, so nothing else triggers delivery. Diffs the
+/// post-turn VM workspace listing against the pre-dispatch baseline
+/// and delivers each new/changed deliverable file (at most
+/// [`MAX_SNAPSHOT_DELIVERY_FILES`], sorted by path) through the same
+/// download + [`media_delivery_blocks`] path as a referenced file.
+///
+/// Only runs for a remote (client-side) workspace, where the VM file
+/// is otherwise unreachable for the user; a local workspace keeps the
+/// old behaviour and pays no snapshot RPCs. Files already rendered
+/// inline or already carried as structured resources this turn are
+/// skipped, and delivered files are marked rendered so the caller's
+/// resource pass cannot deliver them twice. Every failure (listing,
+/// download) is logged and skipped, never failing the turn.
+///
+/// Accepted risk: the VM workspace is shared, so a deliverable file
+/// another process creates or rewrites during the turn also delivers.
+/// The extension filter, the per-turn cap, and the size-change diff
+/// bound that; there is no per-file authorship signal to do better.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_snapshot_new_files(
+    backend: &Arc<dyn MuseBackend>,
+    sink: &Arc<dyn AcpClientSink>,
+    acp_session_id: &str,
+    media_fs: &Arc<ConfinedWorkspaceFS>,
+    dl_dir: &Path,
+    before: &VmWorkspaceSnapshot,
+    already_delivered: &HashSet<String>,
+    rendered_inline_paths: &mut HashSet<String>,
+    emitted_visible: &mut String,
+    cancel: &CancellationToken,
+) {
+    if cancel.is_cancelled() || before.dirs.is_empty() {
+        return;
+    }
+    let dirs: Vec<String> = before.dirs.iter().map(|(dir, _)| dir.clone()).collect();
+    let after = snapshot_vm_workspace(backend, &dirs, cancel).await;
+    if cancel.is_cancelled() {
+        return;
+    }
+    let mut delivered_any = false;
+    let mut attempted = 0usize;
+    for (remote_path, _size) in snapshot_new_files(before, &after) {
+        if attempted >= MAX_SNAPSHOT_DELIVERY_FILES || cancel.is_cancelled() {
+            break;
+        }
+        if rendered_inline_paths.contains(&remote_path) || already_delivered.contains(&remote_path)
+        {
+            continue;
+        }
+        attempted += 1;
+        let fname = safe_leaf_filename(&remote_path);
+        let _ = std::fs::create_dir_all(dl_dir);
+        let dest = dl_dir.join(&fname);
+        if dest.parent() != Some(dl_dir) {
+            tracing::warn!("snapshot delivery skipped {remote_path}: invalid destination name");
+            continue;
+        }
+        if let Err(err) = backend
+            .download_raw(&remote_path, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
+            .await
+        {
+            let _ = std::fs::remove_file(&dest);
+            tracing::warn!("snapshot delivery download failed for {remote_path}: {err}");
+            continue;
+        }
+        let abs = dest.canonicalize().unwrap_or(dest);
+        let mime = if remote_path.to_ascii_lowercase().ends_with(".mov") {
+            "video/quicktime"
+        } else {
+            mused_core::media::guess_mime_type(&remote_path)
+        };
+        let kind = if mime.starts_with("image/") {
+            "image"
+        } else if mime.starts_with("video/") {
+            "video"
+        } else if mime.starts_with("audio/") {
+            "audio"
+        } else {
+            "file"
+        };
+        let mut blocks = Vec::new();
+        let separator = if delivered_any {
+            "\n\n"
+        } else {
+            leading_block_separator(emitted_visible)
+        };
+        if !separator.is_empty() {
+            blocks.push(ContentBlock::new(separator.to_string()));
+        }
+        blocks.extend(
+            media_delivery_blocks(Some(media_fs), &abs, &fname, mime, kind, cancel.clone()).await,
+        );
+        rendered_inline_paths.insert(remote_path);
+        emit_agent_blocks(sink, acp_session_id, blocks, emitted_visible).await;
+        delivered_any = true;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,7 +3252,12 @@ pub async fn run_muse_turn(
     let mut commentary_tool_filter = ToolCallStreamFilter::new();
     let mut choice_filter =
         PlainTextChoiceStreamFilter::new(params.client_supports_prompt_suggestions);
-    let mut image_filter = VmImageStreamFilter::new(dl_dir.clone());
+    let media_fs = params
+        .mcp_bridge
+        .as_ref()
+        .and_then(|bridge| bridge.local_fs.clone());
+    let mut image_filter = VmImageStreamFilter::new(dl_dir.clone())
+        .with_media_delivery(media_fs.clone(), cancel.clone());
     let mut streamed_raw: Vec<String> = Vec::new();
     let mut emitted_visible = String::new();
     let mut collected_resources: Vec<Value> = Vec::new();
@@ -2154,6 +3276,29 @@ pub async fn run_muse_turn(
         Err(_) => 0,
     };
 
+    if cancel.is_cancelled() {
+        return Ok(TurnResult {
+            cancelled: true,
+            last_stream_seq: params.after_stream_seq,
+            last_chat_event_seq: baseline,
+            ..Default::default()
+        });
+    }
+
+    // 1b. Baseline VM workspace listing for end-of-turn snapshot-diff
+    // delivery (see `deliver_snapshot_new_files`): the model sometimes
+    // builds a file and references it nowhere, so only a listing diff
+    // can trigger delivery. Remote (client-side) workspaces only —
+    // that is where a VM file is unreachable for the user, and local
+    // turns should not pay two extra RPCs for it. Best-effort: a
+    // failed baseline simply disables the diff for that directory.
+    let remote_media_fs = media_fs.filter(|fs| fs.is_remote());
+    let vm_snapshot_before = match &remote_media_fs {
+        Some(_) => {
+            snapshot_vm_workspace(&backend, &snapshot_dirs(&params.muse_session_id), &cancel).await
+        }
+        None => VmWorkspaceSnapshot::default(),
+    };
     if cancel.is_cancelled() {
         return Ok(TurnResult {
             cancelled: true,
@@ -2337,7 +3482,7 @@ pub async fn run_muse_turn(
                         choice_filter.flush()
                     );
                     let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-                    tail_blocks.extend(image_filter.flush());
+                    tail_blocks.extend(image_filter.flush(&backend).await);
                     emit_agent_blocks(
                         &sink,
                         &params.acp_session_id,
@@ -2362,7 +3507,7 @@ pub async fn run_muse_turn(
                         choice_filter.flush()
                     );
                     let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-                    tail_blocks.extend(image_filter.flush());
+                    tail_blocks.extend(image_filter.flush(&backend).await);
                     emit_agent_blocks(
                         &sink,
                         &params.acp_session_id,
@@ -3108,7 +4253,7 @@ pub async fn run_muse_turn(
                         choice_filter.flush()
                     );
                     let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-                    tail_blocks.extend(image_filter.flush());
+                    tail_blocks.extend(image_filter.flush(&backend).await);
                     emit_agent_blocks(
                         &sink,
                         &params.acp_session_id,
@@ -3123,8 +4268,19 @@ pub async fn run_muse_turn(
                     enum PresOutcome {
                         Skip,
                         Note(String),
+                        /// Downloaded to the agent host; full-file delivery
+                        /// into the client workspace happens sequentially
+                        /// in the outcome loop so permission prompts for
+                        /// several attachments never stack.
+                        Downloaded {
+                            path: PathBuf,
+                            disp: String,
+                            mime: String,
+                            kind: String,
+                            is_media: bool,
+                        },
                         Rendered {
-                            block: Box<ContentBlock>,
+                            blocks: Vec<ContentBlock>,
                             is_media: bool,
                         },
                     }
@@ -3219,24 +4375,26 @@ pub async fn run_muse_turn(
                         let backend_dl = Arc::clone(&backend);
 
                         pres_futs.push(futures_util::future::Either::Right(async move {
-                            let block = match backend_dl
+                            match backend_dl
                                 .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
                                 .await
                             {
-                                Ok(_written) => {
-                                    let abs_path = dest.canonicalize().unwrap_or(dest);
-                                    media_content_block(&abs_path, &disp, &mime, &kind)
-                                }
+                                Ok(_written) => PresOutcome::Downloaded {
+                                    path: dest.canonicalize().unwrap_or(dest),
+                                    disp,
+                                    mime,
+                                    kind,
+                                    is_media,
+                                },
                                 Err(e) => {
                                     let _ = std::fs::remove_file(&dest);
-                                    ContentBlock::new(format!(
-                                        "`{disp}` (`{norm_rpath}` — not downloaded: {e})"
-                                    ))
+                                    PresOutcome::Rendered {
+                                        blocks: vec![ContentBlock::new(format!(
+                                            "`{disp}` (`{norm_rpath}` — not downloaded: {e})"
+                                        ))],
+                                        is_media,
+                                    }
                                 }
-                            };
-                            PresOutcome::Rendered {
-                                block: Box::new(block),
-                                is_media,
                             }
                         }));
                     }
@@ -3258,23 +4416,63 @@ pub async fn run_muse_turn(
                                 .await;
                                 need_part_separator = true;
                             }
-                            PresOutcome::Rendered { block, is_media } => {
-                                let block = *block;
+                            PresOutcome::Downloaded {
+                                path,
+                                disp,
+                                mime,
+                                kind,
+                                is_media,
+                            } => {
+                                let delivered = media_delivery_blocks(
+                                    image_filter.media_fs.as_ref(),
+                                    &path,
+                                    &disp,
+                                    &mime,
+                                    &kind,
+                                    cancel.clone(),
+                                )
+                                .await;
                                 let sep = if !is_media {
                                     file_attachment_separator(&emitted_visible)
                                 } else {
                                     leading_block_separator(&emitted_visible)
                                 };
                                 let mut blocks = Vec::new();
-                                if block.is_text() {
+                                if !sep.is_empty() {
+                                    blocks.push(ContentBlock::new(sep));
+                                }
+                                blocks.extend(delivered);
+                                emit_agent_blocks(
+                                    &sink,
+                                    &params.acp_session_id,
+                                    blocks,
+                                    &mut emitted_visible,
+                                )
+                                .await;
+                                need_part_separator = true;
+                            }
+                            PresOutcome::Rendered {
+                                blocks: rendered,
+                                is_media,
+                            } => {
+                                let sep = if !is_media {
+                                    file_attachment_separator(&emitted_visible)
+                                } else {
+                                    leading_block_separator(&emitted_visible)
+                                };
+                                let mut blocks = Vec::new();
+                                if rendered.len() == 1 && rendered[0].is_text() {
                                     // Download-failure note: keep the
                                     // separator inside the text chunk.
-                                    blocks.push(ContentBlock::new(format!("{sep}{}", block.text)));
+                                    blocks.push(ContentBlock::new(format!(
+                                        "{sep}{}",
+                                        rendered[0].text
+                                    )));
                                 } else {
                                     if !sep.is_empty() {
                                         blocks.push(ContentBlock::new(sep));
                                     }
-                                    blocks.push(block);
+                                    blocks.extend(rendered);
                                 }
                                 emit_agent_blocks(
                                     &sink,
@@ -3361,7 +4559,7 @@ pub async fn run_muse_turn(
                                 choice_filter.flush()
                             );
                             let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-                            tail_blocks.extend(image_filter.flush());
+                            tail_blocks.extend(image_filter.flush(&backend).await);
                             emit_agent_blocks(
                                 &sink,
                                 &params.acp_session_id,
@@ -3868,7 +5066,7 @@ pub async fn run_muse_turn(
                     choice_filter.flush()
                 );
                 let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-                tail_blocks.extend(image_filter.flush());
+                tail_blocks.extend(image_filter.flush(&backend).await);
                 emit_agent_blocks(
                     &sink,
                     &params.acp_session_id,
@@ -4051,7 +5249,7 @@ pub async fn run_muse_turn(
             choice_filter.flush()
         );
         let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
-        tail_blocks.extend(image_filter.flush());
+        tail_blocks.extend(image_filter.flush(&backend).await);
         emit_agent_blocks(
             &sink,
             &params.acp_session_id,
@@ -4189,6 +5387,42 @@ pub async fn run_muse_turn(
 
     // Deterministic teardown of the Sentinel approval watcher.
     watcher.stop().await;
+
+    // 9. Snapshot-diff delivery: files built on the VM during this
+    // turn that nothing referenced (no attachment, link, or path
+    // mention) still reach the client. Remote workspaces only, never
+    // on a cancelled turn, and failures never fail the turn.
+    if let Some(fs) = &remote_media_fs {
+        if !cancel.is_cancelled() {
+            // Structured resources are delivered by the caller's
+            // attachment pass after this turn returns; do not race it.
+            let mut already_delivered: HashSet<String> = HashSet::new();
+            for res in &collected_resources {
+                for key in ["remote_path", "path"] {
+                    if let Some(raw) = res.get(key).and_then(|v| v.as_str()) {
+                        if let Ok(norm) = normalize_remote_path(raw) {
+                            if norm.starts_with("workspace/") {
+                                already_delivered.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+            deliver_snapshot_new_files(
+                &backend,
+                &sink,
+                &params.acp_session_id,
+                fs,
+                &dl_dir,
+                &vm_snapshot_before,
+                &already_delivered,
+                &mut image_filter.rendered_inline_paths,
+                &mut emitted_visible,
+                &cancel,
+            )
+            .await;
+        }
+    }
 
     let mut all_tool_calls = tool_filter.calls;
     all_tool_calls.extend(commentary_tool_filter.calls);

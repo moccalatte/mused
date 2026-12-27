@@ -82,6 +82,18 @@ pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+/// Subdirectory of the client workspace that receives delivered media.
+pub const MEDIA_DELIVERY_DIR: &str = "mused-media";
+/// Hard cap for full-file media delivery into a client workspace. Above
+/// this the inline preview (plus an honest note) is all that travels.
+pub const MAX_MEDIA_DELIVERY_BYTES: usize = 64 * 1024 * 1024;
+/// Base64 chars per part file written through client `fs/write_text_file`.
+const MEDIA_B64_PART_CHARS: usize = 128 * 1024;
+/// Base64 chars per terminal echo append (command-line length safety).
+const MEDIA_ECHO_CHUNK_CHARS: usize = 6_000;
+/// Cap for the terminal-only echo route: every chunk is a terminal spawn.
+const MAX_MEDIA_ECHO_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn is_workspace_tool(tool_name: &str) -> bool {
     WORKSPACE_TOOL_NAMES.contains(&tool_name)
 }
@@ -153,6 +165,233 @@ fn is_windows_drive_absolute(raw: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Sanitize a generated file's leaf name for delivery into a client
+/// workspace and append the content-hash suffix (`stem-<hash8>.ext`).
+/// Returns `None` for anything that is not a plain leaf name: separators,
+/// traversal, NUL, empty, or a Windows reserved device name. Characters
+/// that are illegal or wildcard-active on either platform are replaced
+/// with `-`, so the result is safe inside single-quoted shell/PowerShell
+/// strings and wildcard patterns alike.
+fn sanitize_media_file_name(file_name: &str, hash8: &str) -> Option<String> {
+    let name = file_name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')' | '+' | '\'') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    // Split a plausible extension (short, alphanumeric) from the stem.
+    let (stem, ext) = match cleaned.rsplit_once('.') {
+        Some((stem, ext))
+            if !ext.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            // ".png" / "..png": no real stem, keep the extension.
+            let stem = stem.trim().trim_start_matches('.').trim_end();
+            if stem.is_empty() {
+                ("attachment", Some(ext))
+            } else {
+                (stem, Some(ext))
+            }
+        }
+        _ => (cleaned, None),
+    };
+    if stem.is_empty() {
+        return None;
+    }
+    // Windows reserved device names, with or without extension.
+    let stem_upper = stem.trim().to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return None;
+    }
+    // Bound the stem so part/tmp suffixes stay well under filename limits.
+    let stem: String = stem.chars().take(80).collect();
+    let stem = stem.trim_end();
+    if stem.is_empty() {
+        return None;
+    }
+    Some(match ext {
+        Some(ext) => format!("{stem}-{hash8}.{ext}"),
+        None => format!("{stem}-{hash8}"),
+    })
+}
+
+/// `true` when the payload can travel as a plain text file: valid UTF-8
+/// with a text-ish extension. Used only for the fs-write-only route,
+/// where binary bytes have no transport.
+fn is_text_media_payload(file_name: &str, bytes: &[u8]) -> bool {
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return false;
+    }
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "log"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "css"
+            | "js"
+            | "ts"
+            | "py"
+            | "rs"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "sh"
+    )
+}
+
+/// Single-quote a string for PowerShell (`'` doubles to `''`).
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Single-quote a string for POSIX `sh` (`'` becomes `'\''`).
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Parse the final size echoed by a decode script: the last output line
+/// that is a bare non-negative integer.
+fn parse_trailing_size(output: &str) -> Option<u64> {
+    output
+        .lines()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .and_then(|l| l.parse::<u64>().ok())
+}
+
+/// Decode script for the part-file route. Decodes to a `.tmp` sibling,
+/// verifies the byte count, then moves into place and removes the parts,
+/// echoing the final size. All paths are pre-sanitized/confined; the only
+/// other interpolations are integers.
+fn media_decode_parts_script(
+    dir: &str,
+    dest: &str,
+    uniq_name: &str,
+    part_count: usize,
+    expected_len: usize,
+    windows: bool,
+) -> String {
+    let tmp = format!("{dir}/{uniq_name}.tmp");
+    if windows {
+        format!(
+            "$ErrorActionPreference='Stop'; \
+             [IO.Directory]::CreateDirectory({dir_q}) | Out-Null; \
+             $parts=@(Get-ChildItem -LiteralPath {dir_q} -Filter {filter_q} | Sort-Object Name | ForEach-Object {{ $_.FullName }}); \
+             if ($parts.Count -ne {part_count}) {{ throw \"part count $($parts.Count) != {part_count}\" }}; \
+             $b64=[string]::Concat(($parts | ForEach-Object {{ [IO.File]::ReadAllText($_) }})); \
+             [IO.File]::WriteAllBytes({tmp_q},[Convert]::FromBase64String($b64)); \
+             if ((Get-Item -LiteralPath {tmp_q}).Length -ne {expected_len}) {{ throw 'size mismatch' }}; \
+             Move-Item -LiteralPath {tmp_q} -Destination {dest_q} -Force; \
+             Remove-Item -LiteralPath $parts -Force; \
+             Write-Output (Get-Item -LiteralPath {dest_q}).Length",
+            dir_q = ps_single_quote(dir),
+            filter_q = ps_single_quote(&format!("{uniq_name}.b64.part*")),
+            tmp_q = ps_single_quote(&tmp),
+            dest_q = ps_single_quote(dest),
+        )
+    } else {
+        // `base64 -d` is GNU and macOS; a client without it fails the
+        // script and delivery falls back to the preview.
+        format!(
+            "mkdir -p {dir_q} && set -- {part_prefix_q}*; \
+             [ \"$#\" -eq {part_count} ] && cat \"$@\" | base64 -d > {tmp_q} && \
+             [ \"$(wc -c < {tmp_q} | tr -d ' ')\" -eq {expected_len} ] && \
+             mv -f {tmp_q} {dest_q} && rm -f \"$@\" && wc -c < {dest_q}",
+            dir_q = sh_single_quote(dir),
+            part_prefix_q = sh_single_quote(&format!("{dir}/{uniq_name}.b64.part")),
+            tmp_q = sh_single_quote(&tmp),
+            dest_q = sh_single_quote(dest),
+        )
+    }
+}
+
+/// Decode script for the echo route (single `.b64` file). Same
+/// tmp-then-move discipline as [`media_decode_parts_script`].
+fn media_decode_file_script(
+    dir: &str,
+    dest: &str,
+    uniq_name: &str,
+    expected_len: usize,
+    windows: bool,
+) -> String {
+    let tmp = format!("{dir}/{uniq_name}.tmp");
+    let b64_file = format!("{dir}/{uniq_name}.b64");
+    if windows {
+        format!(
+            "$ErrorActionPreference='Stop'; \
+             [IO.File]::WriteAllBytes({tmp_q},[Convert]::FromBase64String([IO.File]::ReadAllText({b64_q}))); \
+             if ((Get-Item -LiteralPath {tmp_q}).Length -ne {expected_len}) {{ throw 'size mismatch' }}; \
+             Move-Item -LiteralPath {tmp_q} -Destination {dest_q} -Force; \
+             Remove-Item -LiteralPath {b64_q} -Force; \
+             Write-Output (Get-Item -LiteralPath {dest_q}).Length",
+            tmp_q = ps_single_quote(&tmp),
+            b64_q = ps_single_quote(&b64_file),
+            dest_q = ps_single_quote(dest),
+        )
+    } else {
+        format!(
+            "base64 -d {b64_q} > {tmp_q} && \
+             [ \"$(wc -c < {tmp_q} | tr -d ' ')\" -eq {expected_len} ] && \
+             mv -f {tmp_q} {dest_q} && rm -f {b64_q} && wc -c < {dest_q}",
+            b64_q = sh_single_quote(&b64_file),
+            tmp_q = sh_single_quote(&tmp),
+            dest_q = sh_single_quote(dest),
+        )
+    }
 }
 
 /// Normalize a client-side path to forward slashes, resolving `.`/`..`
@@ -919,6 +1158,398 @@ impl ConfinedWorkspaceFS {
 
     pub fn supports_client_write(&self) -> bool {
         self.client_fs_caps.write_text_file && self.client_fs.is_some()
+    }
+
+    /// Deliver a generated media file, byte for byte, into the client-side
+    /// workspace (`<remote_cwd>/mused-media/<name>-<hash8>.<ext>`) and return
+    /// the client-side path.
+    ///
+    /// Why: inline ACP media blocks are bounded by strict clients (a
+    /// serialized non-text block over 64 KiB is replaced with a marker), so
+    /// generated images can only travel inline as a downscaled preview that
+    /// blurs on zoom. A `resource_link` pointing at a file that actually
+    /// exists on the client machine renders full-resolution there (Troupe
+    /// reads image/video `file://` links from the local path), so the full
+    /// file is written into the client's own workspace first.
+    ///
+    /// Transport, in preference order:
+    /// 1. client `fs/write_text_file` + client `terminal/*`: base64 in
+    ///    ≤128 KiB-char part files under `mused-media/`, then ONE terminal
+    ///    command decodes, size-checks, moves into place, and deletes the
+    ///    parts. (ACP `fs/*` is text-only; there is no binary write.)
+    /// 2. `fs/write_text_file` only, text payload: written directly.
+    /// 3. `terminal/*` only: base64 echoed in ≤6000-char appends (safe
+    ///    command-line length), then decoded as in (1). Capped at 16 MiB —
+    ///    every chunk is a separate terminal spawn.
+    ///
+    /// The destination name always carries an 8-hex-char content-hash
+    /// suffix: re-delivering identical bytes is idempotent, and a delivery
+    /// can never overwrite a file the user already had. One
+    /// `PermissionAction::LocalEdit` gate covers the whole delivery.
+    ///
+    /// Best-effort by contract: local workspace, unusable name, missing
+    /// capability, denied permission, or any transport failure returns
+    /// `Ok(None)` so the caller falls back to the inline preview instead of
+    /// failing the turn.
+    pub async fn deliver_media_file(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, MusedError> {
+        let Some(remote_cwd) = self.remote_cwd.clone() else {
+            // Local workspace: the file is already on the client's machine.
+            return Ok(None);
+        };
+        if bytes.len() > MAX_MEDIA_DELIVERY_BYTES || cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let hash8 = &sha256_hex(bytes)[..8];
+        let Some(uniq_name) = sanitize_media_file_name(file_name, hash8) else {
+            return Ok(None);
+        };
+        if is_secret_path(Path::new(file_name)) || is_secret_path(Path::new(&uniq_name)) {
+            return Ok(None);
+        }
+        let dest = match self.resolve_confined_path(&format!("{MEDIA_DELIVERY_DIR}/{uniq_name}")) {
+            Ok(p) => p.display().to_string(),
+            Err(_) => return Ok(None),
+        };
+        let dir = format!("{remote_cwd}/{MEDIA_DELIVERY_DIR}");
+        let windows = is_windows_drive_absolute(&remote_cwd);
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Route {
+            Parts,
+            DirectText,
+            Echo,
+        }
+        // Decide viability BEFORE prompting: never ask permission for a
+        // delivery the client's capabilities cannot complete.
+        let route = match (
+            self.supports_client_write(),
+            self.supports_client_terminal(),
+        ) {
+            (true, true) => Route::Parts,
+            (true, false) if is_text_media_payload(&uniq_name, bytes) => Route::DirectText,
+            (false, true) if bytes.len() <= MAX_MEDIA_ECHO_BYTES => Route::Echo,
+            _ => return Ok(None),
+        };
+
+        let mut req = PermissionRequest::new(
+            &self.session_id,
+            PermissionAction::LocalEdit,
+            format!(
+                "Save generated media {uniq_name} ({} bytes) to workspace",
+                bytes.len()
+            ),
+        );
+        req.tool_name = Some("mused.media_delivery".to_string());
+        req.kind = Some("edit".to_string());
+        req.locations = vec![ToolCallLocation {
+            path: dest.clone(),
+            line: None,
+        }];
+        req.raw_input = Some(json!({
+            "path": format!("{MEDIA_DELIVERY_DIR}/{uniq_name}"),
+            "bytes": bytes.len(),
+        }));
+        let decision = self
+            .permissions
+            .check(req, cancel.clone(), self.permission_requester.as_deref())
+            .await;
+        match decision {
+            Ok(d) if d.allowed => {}
+            // Denied, cancelled, or gate error: preview fallback, not a
+            // failed turn.
+            _ => return Ok(None),
+        }
+
+        let delivered = match route {
+            Route::DirectText => {
+                // is_text_media_payload already proved valid UTF-8.
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                self.client_write_text(&dest, text).await
+            }
+            Route::Parts => {
+                self.deliver_via_parts(&dir, &dest, &uniq_name, bytes, windows, &cancel)
+                    .await
+            }
+            Route::Echo => {
+                self.deliver_via_echo(&dir, &dest, &uniq_name, bytes, windows, &cancel)
+                    .await
+            }
+        };
+        Ok(delivered.then_some(dest))
+    }
+
+    /// One client `fs/write_text_file` call. `false` on any failure; never
+    /// falls back to the local disk (the path is on the client machine).
+    async fn client_write_text(&self, path: &str, content: String) -> bool {
+        let Some(client_fs) = &self.client_fs else {
+            return false;
+        };
+        client_fs
+            .write_text_file(FsWriteTextFileParams {
+                session_id: self.session_id.clone(),
+                path: path.to_string(),
+                content,
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Route 1: base64 part files via client fs, one terminal decode.
+    async fn deliver_via_parts(
+        &self,
+        dir: &str,
+        dest: &str,
+        uniq_name: &str,
+        bytes: &[u8],
+        windows: bool,
+        cancel: &CancellationToken,
+    ) -> bool {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let chunks: Vec<&str> = if encoded.is_empty() {
+            vec![""]
+        } else {
+            encoded
+                .as_bytes()
+                .chunks(MEDIA_B64_PART_CHARS)
+                .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+                .collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if cancel.is_cancelled() {
+                self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                    .await;
+                return false;
+            }
+            // Zero-padded index: lexical sort == numeric order in the
+            // decode command's wildcard listing.
+            let part_path = format!("{dir}/{uniq_name}.b64.part{idx:06}");
+            if !self.client_write_text(&part_path, chunk.to_string()).await {
+                self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                    .await;
+                return false;
+            }
+        }
+        let script =
+            media_decode_parts_script(dir, dest, uniq_name, chunks.len(), bytes.len(), windows);
+        if self
+            .run_media_decode(script, bytes.len(), windows, cancel)
+            .await
+        {
+            true
+        } else {
+            self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                .await;
+            false
+        }
+    }
+
+    /// Route 3: base64 echoed through the client terminal in small appends,
+    /// then the same decode step. Every interpolated value is either the
+    /// sanitized file name, the confined workspace path, or base64 text
+    /// (charset `[A-Za-z0-9+/=]`), all single-quoted.
+    async fn deliver_via_echo(
+        &self,
+        dir: &str,
+        dest: &str,
+        uniq_name: &str,
+        bytes: &[u8],
+        windows: bool,
+        cancel: &CancellationToken,
+    ) -> bool {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let b64_file = format!("{dir}/{uniq_name}.b64");
+        let chunks: Vec<&str> = if encoded.is_empty() {
+            vec![""]
+        } else {
+            encoded
+                .as_bytes()
+                .chunks(MEDIA_ECHO_CHUNK_CHARS)
+                .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+                .collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if cancel.is_cancelled() {
+                self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                    .await;
+                return false;
+            }
+            let script = if windows {
+                if idx == 0 {
+                    format!(
+                        "$ErrorActionPreference='Stop'; [IO.Directory]::CreateDirectory({}) | Out-Null; [IO.File]::WriteAllText({},'{}')",
+                        ps_single_quote(dir),
+                        ps_single_quote(&b64_file),
+                        chunk
+                    )
+                } else {
+                    format!(
+                        "$ErrorActionPreference='Stop'; [IO.File]::AppendAllText({},'{}')",
+                        ps_single_quote(&b64_file),
+                        chunk
+                    )
+                }
+            } else if idx == 0 {
+                format!(
+                    "mkdir -p {} && printf '%s' '{}' > {}",
+                    sh_single_quote(dir),
+                    chunk,
+                    sh_single_quote(&b64_file)
+                )
+            } else {
+                format!("printf '%s' '{}' >> {}", chunk, sh_single_quote(&b64_file))
+            };
+            if !self
+                .run_client_terminal_script(&script, windows, cancel, Duration::from_secs(30))
+                .await
+                .is_some_and(|(exit, _)| exit == 0)
+            {
+                self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                    .await;
+                return false;
+            }
+        }
+        let script = media_decode_file_script(dir, dest, uniq_name, bytes.len(), windows);
+        if self
+            .run_media_decode(script, bytes.len(), windows, cancel)
+            .await
+        {
+            true
+        } else {
+            self.cleanup_media_parts(dir, uniq_name, windows, cancel)
+                .await;
+            false
+        }
+    }
+
+    /// Run a decode script and verify exit code 0 AND the echoed final
+    /// size matching the payload length.
+    async fn run_media_decode(
+        &self,
+        script: String,
+        expected_len: usize,
+        windows: bool,
+        cancel: &CancellationToken,
+    ) -> bool {
+        // Decoding tens of MiB is seconds of work; allow generous headroom
+        // for a slow client disk without hanging the turn forever.
+        let timeout = Duration::from_secs(60 + (expected_len / (1024 * 1024)) as u64 * 2)
+            .min(Duration::from_secs(600));
+        match self
+            .run_client_terminal_script(&script, windows, cancel, timeout)
+            .await
+        {
+            Some((0, output)) => parse_trailing_size(&output) == Some(expected_len as u64),
+            _ => false,
+        }
+    }
+
+    /// Best-effort removal of part/tmp files after a failed delivery.
+    /// Never touches the destination itself: it may be a good copy from an
+    /// earlier identical delivery (same content hash, same name).
+    async fn cleanup_media_parts(
+        &self,
+        dir: &str,
+        uniq_name: &str,
+        windows: bool,
+        cancel: &CancellationToken,
+    ) {
+        if !self.supports_client_terminal() {
+            return;
+        }
+        let tmp = format!("{dir}/{uniq_name}.tmp");
+        let script = if windows {
+            // -LiteralPath for the directory: -Path would treat [ ] in a
+            // user folder name as wildcard syntax.
+            format!(
+                "Get-ChildItem -LiteralPath {} -Filter {} -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+                ps_single_quote(dir),
+                ps_single_quote(&format!("{uniq_name}.b64.part*")),
+                ps_single_quote(&format!("{dir}/{uniq_name}.b64")),
+                ps_single_quote(&tmp),
+            )
+        } else {
+            format!(
+                "rm -f {}* {} {}",
+                sh_single_quote(&format!("{dir}/{uniq_name}.b64.part")),
+                sh_single_quote(&format!("{dir}/{uniq_name}.b64")),
+                sh_single_quote(&tmp),
+            )
+        };
+        let _ = self
+            .run_client_terminal_script(&script, windows, cancel, Duration::from_secs(30))
+            .await;
+    }
+
+    /// Spawn one command on the client terminal (PowerShell on a Windows
+    /// workspace, `sh -c` elsewhere) with cwd = the remote workspace root,
+    /// which is guaranteed to exist. Returns `(exit_code, output)`.
+    /// This bypasses `run_command_rich` on purpose: delivery already took
+    /// its single LocalEdit permission gate, and a second LocalExec prompt
+    /// for our own fixed decode script would be pure friction.
+    async fn run_client_terminal_script(
+        &self,
+        script: &str,
+        windows: bool,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Option<(i32, String)> {
+        let term = self.terminal_requester.as_ref()?;
+        let (command, args) = if windows {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    script.to_string(),
+                ],
+            )
+        } else {
+            ("sh".to_string(), vec!["-c".to_string(), script.to_string()])
+        };
+        let created = term
+            .create(TerminalCreateParams {
+                session_id: self.session_id.clone(),
+                command,
+                args,
+                cwd: self.remote_cwd.clone(),
+                env: Vec::new(),
+                output_byte_limit: Some(MAX_EXEC_OUTPUT_BYTES as u64),
+            })
+            .await
+            .ok()?;
+        let id_params = TerminalIdParams {
+            session_id: self.session_id.clone(),
+            terminal_id: created.terminal_id,
+        };
+        let mut exit_code: Option<i32> = None;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = term.kill(id_params.clone()).await;
+            }
+            wait_res = tokio::time::timeout(timeout, term.wait_for_exit(id_params.clone())) => {
+                match wait_res {
+                    Ok(Ok(st)) => exit_code = st.exit_code,
+                    _ => {
+                        let _ = term.kill(id_params.clone()).await;
+                    }
+                }
+            }
+        }
+        let out_res = term.output(id_params.clone()).await.unwrap_or_default();
+        let _ = term.release(id_params).await;
+        if exit_code.is_none() {
+            exit_code = out_res.exit_status.as_ref().and_then(|s| s.exit_code);
+        }
+        exit_code.map(|code| (code, out_res.output))
     }
 
     /// Resolve `raw_path` and verify it remains strictly confined within `self.cwd`.

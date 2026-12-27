@@ -64,7 +64,7 @@ use crate::slash::{
     SlashOutcome,
 };
 use crate::streaming::{
-    attachment_content_blocks, emit_agent_blocks, file_attachment_separator,
+    attachment_content_blocks_with_delivery, emit_agent_blocks, file_attachment_separator,
     leading_block_separator, media_content_block, run_muse_turn, safe_leaf_filename,
     sanitize_markdown_label, AcpClientSink, MuseBackend, MuseEventStream, TurnParams,
 };
@@ -417,7 +417,10 @@ fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String
     format!(
         "[Session] cwd `{}`, VM scratch `{scratch_dir}`. \
          Stay scoped to this thread/project; don't mix other projects' memory/tasks \
-         unless asked. Finish within the turn (idle session may close ~2 min).",
+         unless asked. Finish within the turn (idle session may close ~2 min). \
+         Files you produce for the user (video, documents, exports): include an \
+         own-line markdown link `[name](sandbox://workspace/<path>)` in your reply \
+         so the client receives the file; mentioning a VM path alone delivers nothing.",
         cwd.display()
     )
 }
@@ -2765,7 +2768,22 @@ impl MuseACPAgent {
             non_patch_resources.push(res.clone());
         }
 
-        let blocks = attachment_content_blocks(&non_patch_resources, rendered_inline_paths);
+        // Full-file delivery into the client workspace when it lives on
+        // the client machine; local workspaces keep preview-only blocks.
+        let media_fs = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|sess| sess.mcp_bridge.as_ref())
+            .and_then(|bridge| bridge.local_fs.clone());
+        let blocks = attachment_content_blocks_with_delivery(
+            &non_patch_resources,
+            rendered_inline_paths,
+            media_fs.as_ref(),
+            cancel,
+        )
+        .await;
         if !blocks.is_empty() {
             let mut visible = emitted_visible.to_string();
             emit_agent_blocks(&self.sink, session_id, blocks, &mut visible).await;
