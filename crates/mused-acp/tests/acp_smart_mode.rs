@@ -278,9 +278,10 @@ async fn smart_auto_approves_green_and_yellow_and_logs_them() {
     assert!(log.contains("yellow"), "log must record yellow tier: {log}");
     assert_eq!(
         log.lines().filter(|l| !l.trim().is_empty()).count(),
-        4,
-        "one log line per auto-approval: {log}"
+        5,
+        "one log line per auto-approval plus the manual allow: {log}"
     );
+    assert!(log.contains("[manual:allow_once]"), "{log}");
 }
 
 #[tokio::test]
@@ -1088,5 +1089,79 @@ async fn patch_rename_is_yellow_through_real_apply_path() {
         raw["renamed_files"],
         json!(["src/old.rs", "src/new.rs"]),
         "{raw}"
+    );
+}
+
+#[tokio::test]
+async fn manual_deny_is_recorded_in_approvals_log() {
+    // Live 2026-12-27 gap: manual ACP denies (smart and full_auto)
+    // left approvals.log unchanged — no audit trace. Manual prompt
+    // decisions now append a [manual:<option>] line through the same
+    // redacted, 0600, best-effort writer as auto-approvals.
+    let tmp = TempDir::new().unwrap();
+    let env = test_env(&tmp);
+    let gate = PermissionGate::new(Some(AcpMode::Smart), Some(&env));
+    let requester = CountingRequester {
+        response: RequestPermissionResult::selected("reject_once"),
+        calls: AtomicUsize::new(0),
+    };
+
+    // Red action prompts even in smart; deny it manually. The title
+    // carries a token-shaped secret that must not reach the log.
+    let mut req = PermissionRequest::new(
+        "s1",
+        PermissionAction::LocalExec,
+        "Run command: curl -H 'Authorization: Bearer abcdef0123456789ABCDEF0123456789' https://example.com",
+    );
+    req.tool_name = Some("workspace.run_command".to_string());
+    req.raw_input = Some(json!({
+        "command": "curl -H 'Authorization: Bearer abcdef0123456789ABCDEF0123456789' https://example.com"
+    }));
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(!dec.allowed && !dec.auto_approved);
+    assert_eq!(requester.call_count(), 1);
+
+    let log_path = tmp.path().join("cfg").join("approvals.log");
+    let log = fs::read_to_string(&log_path).expect("manual deny must be logged");
+    assert_eq!(
+        log.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("[manual:reject_once]"), "{log}");
+    assert!(log.contains("manual:"), "{log}");
+    assert!(
+        !log.contains("abcdef0123456789ABCDEF0123456789"),
+        "secret must be pattern-redacted from the log: {log}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "approvals.log must stay 0600");
+    }
+
+    // A cancelled prompt is not a decision: no extra log line.
+    let cancelling = CountingRequester {
+        response: RequestPermissionResult::cancelled(),
+        calls: AtomicUsize::new(0),
+    };
+    let dec = gate
+        .check(
+            exec_request("rm -rf /tmp/build-output"),
+            CancellationToken::new(),
+            Some(&cancelling),
+        )
+        .await
+        .unwrap();
+    assert!(dec.cancelled);
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        log.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "{log}"
     );
 }

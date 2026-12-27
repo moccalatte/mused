@@ -12,12 +12,16 @@ use tokio::sync::Mutex;
 
 use crate::activity::{build_activity_snapshot, extract_vm_activity, ActivitySnapshot};
 use crate::auth::{check_cookies_valid, connect_gateway, wake_vm};
-use crate::config::{load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths};
+use crate::config::{
+    config_vm_id, load_config_at, resolve_cookies_path, resolve_paths, EnvMap, MusedPaths,
+};
 use crate::error::MusedError;
 use crate::gateway::{DuplexStream, Gateway, Subscription};
 use crate::media::{
-    collect_turn_reply, download_dir_for, download_reply_resources, latest_commentary_after,
-    latest_streaming_reply, normalize_remote_path, replace_widget_tokens, upload_file_chunked,
+    collect_reply_after_prompt, collect_turn_reply, debug_event_classification, download_dir_for,
+    download_reply_resources, event_message_ids, event_seq, find_prompt_event,
+    latest_commentary_after, latest_streaming_reply, normalize_remote_path, replace_widget_tokens,
+    upload_file_chunked,
 };
 use crate::projects::ProjectStore;
 use crate::proto::routes;
@@ -184,6 +188,211 @@ impl Default for SendOptions {
             download_dir: None,
         }
     }
+}
+
+/// How a session-less send/wait proves which thread it belongs to:
+/// candidate `(session_id, baseline)` pairs plus, for sends, the exact
+/// prompt text whose recorded user event identifies the thread.
+struct ThreadDiscovery {
+    prompt: Option<String>,
+    candidates: Vec<(String, i64)>,
+    /// Whether `candidates` provably covers every thread the prompt
+    /// could have landed in: the thread list was not truncated by
+    /// the discovery cap, every listed thread named a session id,
+    /// and every candidate's baseline history was readable. Prompt
+    /// uniqueness over an incomplete subset proves nothing — the
+    /// real target may sit outside the cap (or behind a failed
+    /// history read) while another thread records the same generic
+    /// prompt (verifier-final B4) — so an incomplete set never
+    /// resolves a prompt discovery.
+    complete: bool,
+    /// Global pre-send / caller baseline, used to rebuild candidates
+    /// when the initial snapshot came back empty (threads list
+    /// failed transiently). Per-thread baselines cannot be rebuilt
+    /// after dispatch — they would sit after the prompt — but a
+    /// shared baseline still proves the prompt thread, fail-closed
+    /// on ambiguity.
+    shared_baseline: i64,
+}
+
+/// Candidate session ids from a thread list, capped at `cap`, plus
+/// whether the list is provably complete: more threads than the cap
+/// (the caller fetches `cap + 1` so truncation is detectable) or a
+/// thread naming no session id both make the set a subset, and
+/// prompt uniqueness over a subset must not resolve (B4).
+fn candidate_sids(threads: &[Value], cap: usize) -> (Vec<String>, bool) {
+    let mut complete = threads.len() <= cap;
+    let mut sids: Vec<String> = Vec::new();
+    for thread in threads.iter().take(cap) {
+        match thread
+            .get("session_id")
+            .or_else(|| thread.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => {
+                if !sids.iter().any(|existing| existing == sid) {
+                    sids.push(sid.to_string());
+                }
+            }
+            None => complete = false,
+        }
+    }
+    (sids, complete)
+}
+
+/// Resolve one discovery scan. With a prompt, resolution requires a
+/// provably complete candidate set and a scan with no failed history
+/// reads: a generic prompt unique among the threads we managed to
+/// read may also sit in the one we could not (B4). Without a prompt
+/// (bare wait), the earliest reply among readable candidates wins,
+/// as documented for that call.
+fn resolve_discovery(
+    scans: &[(String, i64, Vec<Value>)],
+    prompt: Option<&str>,
+    candidates_complete: bool,
+    scan_errors: usize,
+) -> Option<(String, i64)> {
+    match prompt {
+        Some(prompt) => {
+            if !candidates_complete || scan_errors > 0 {
+                return None;
+            }
+            pick_prompt_thread(scans, prompt)
+        }
+        None => pick_earliest_reply_thread(scans),
+    }
+}
+
+/// True when the history window has slid past `baseline`: it is
+/// full and its oldest event is already after the baseline, so a
+/// prompt recorded just after the baseline may have aged out of
+/// the window while its (later) reply is still inside.
+fn prompt_aged_out(events: &[Value], baseline: i64) -> bool {
+    events.len() >= 50
+        && events
+            .iter()
+            .map(event_seq)
+            .filter(|seq| *seq > 0)
+            .min()
+            .is_some_and(|oldest| oldest > baseline)
+}
+
+/// Reply collection for one wait poll. With a known prompt, only
+/// the segment answering that exact prompt counts — a completed
+/// final from an earlier or later turn in the same busy thread is
+/// never taken. The unanchored fallback runs only when the session
+/// is already proven ours and the prompt has aged out of a full
+/// history window; while the prompt simply has not landed yet, a
+/// previous turn's final after the baseline must not leak in.
+fn collect_wait_reply(
+    events: &[Value],
+    baseline: i64,
+    prompt: Option<&str>,
+    session_proven: bool,
+) -> Option<Value> {
+    match prompt {
+        Some(prompt) => collect_reply_after_prompt(events, baseline, prompt).or_else(|| {
+            if session_proven && prompt_aged_out(events, baseline) {
+                collect_turn_reply(events, baseline)
+            } else {
+                None
+            }
+        }),
+        None => collect_turn_reply(events, baseline),
+    }
+}
+
+/// Merge two history windows of the same thread, primary first:
+/// an event present in both keeps the primary window's shape.
+/// Dedupe key is `(seq, event_name)` for seq-bearing events;
+/// seq-less events are all kept (collect sorts/filters anyway).
+fn merge_history_windows(primary: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    for ev in primary.into_iter().chain(extra) {
+        let seq = event_seq(&ev);
+        if seq > 0 {
+            let name = ev
+                .get("event_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !seen.insert((seq, name)) {
+                continue;
+            }
+        }
+        merged.push(ev);
+    }
+    merged
+}
+
+/// Opt-in wait debugging: `MUSED_DEBUG_WAIT=1` logs one line per
+/// poll to stderr (seq/role/status/collect decision only — never
+/// message content or credentials), so a live retest shows exactly
+/// which window/veto kept a completed reply unrecognized.
+fn debug_wait_enabled() -> bool {
+    std::env::var("MUSED_DEBUG_WAIT").is_ok_and(|v| v == "1")
+}
+
+fn debug_window_summary(label: &str, events: &[Value]) -> String {
+    let seqs: Vec<i64> = events.iter().map(event_seq).filter(|s| *s > 0).collect();
+    format!(
+        "{label}_count={} {label}_min_seq={} {label}_max_seq={}",
+        events.len(),
+        seqs.iter().min().copied().unwrap_or(0),
+        seqs.iter().max().copied().unwrap_or(0),
+    )
+}
+
+fn still_running(
+    session_id: &Option<String>,
+    baseline: i64,
+    partial_text: &str,
+    last_commentary: &Option<String>,
+    start: Instant,
+) -> Value {
+    json!({
+        "status": "still_running",
+        "session_id": session_id,
+        "baseline": baseline,
+        "partial_text": partial_text,
+        "last_commentary": last_commentary,
+        "elapsed_seconds": start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Pick the one candidate thread whose history records `prompt` as a
+/// user event after its pre-send baseline. Zero matches (not landed
+/// yet, or the server rewrote the prompt) and ambiguous matches (the
+/// same prompt landed in two threads) both resolve to `None`: the
+/// caller keeps polling / falls back instead of guessing a thread.
+fn pick_prompt_thread(scans: &[(String, i64, Vec<Value>)], prompt: &str) -> Option<(String, i64)> {
+    let mut matches = scans
+        .iter()
+        .filter(|(_, baseline, events)| find_prompt_event(events, *baseline, prompt).is_some())
+        .map(|(sid, baseline, _)| (sid.clone(), *baseline));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Pick the candidate thread holding the earliest completed reply
+/// after its baseline (bare wait without a session: the baseline is a
+/// global seq cursor, so the first reply past it is the waited turn).
+fn pick_earliest_reply_thread(scans: &[(String, i64, Vec<Value>)]) -> Option<(String, i64)> {
+    scans
+        .iter()
+        .filter_map(|(sid, baseline, events)| {
+            collect_turn_reply(events, *baseline)
+                .and_then(|reply| reply.get("seq").and_then(|v| v.as_i64()))
+                .map(|seq| (seq, sid.clone(), *baseline))
+        })
+        .min_by_key(|(seq, _, _)| *seq)
+        .map(|(_, sid, baseline)| (sid, baseline))
 }
 
 /// Unified high-level Muse API facade shared by CLI, MCP, and ACP.
@@ -384,10 +593,7 @@ impl MuseClient {
         let (authenticated, auth_error) = check_cookies_valid(&self.paths, self.env.as_ref()).await;
 
         let mut vm_status = "unknown".to_string();
-        let mut vm_id = cfg
-            .get("vm_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let mut vm_id = config_vm_id(&cfg, &self.paths, self.env.as_ref());
         let mut health = Value::Null;
         let mut identity = Value::Null;
         let mut thread_count: Option<usize> = None;
@@ -446,6 +652,7 @@ impl MuseClient {
         let activity = extract_vm_activity(&health);
         let mut res = json!({
             "ok": authenticated && (!check_vm || vm_status == "online"),
+            "account": self.paths.account,
             "authenticated": authenticated,
             "auth_error": auth_error,
             "cookies_path": cookies_path.display().to_string(),
@@ -707,6 +914,82 @@ impl MuseClient {
         ))
     }
 
+    /// Candidate threads for resolving a send/wait that named no
+    /// session: `(session_id, baseline_seq)` per thread, plus whether
+    /// the set is provably complete (see [`ThreadDiscovery::complete`]).
+    /// For a send, baselines are each thread's pre-send max seq; for a
+    /// bare wait, every candidate shares the caller's global baseline
+    /// cursor. Threads whose baseline history cannot be read are
+    /// dropped from the set and mark it incomplete, so prompt
+    /// uniqueness is never proven over the readable subset (B4).
+    /// Capped so discovery stays a bounded poll, not a crawl; the cap
+    /// is fetched as cap+1 so truncation is detectable.
+    async fn thread_candidates(&self, shared_baseline: Option<i64>) -> (Vec<(String, i64)>, bool) {
+        // 100, not 25: a real account easily has more than 25 threads
+        // (27 on the live test account), and a cap below the real count
+        // makes every session-less send fail closed. Baseline/scan
+        // history reads run concurrently, so the cost stays bounded.
+        const MAX_DISCOVERY_THREADS: usize = 100;
+        let Ok(threads) = self.threads(false, Some(MAX_DISCOVERY_THREADS + 1)).await else {
+            return (Vec::new(), false);
+        };
+        let (sids, mut complete) = candidate_sids(&threads, MAX_DISCOVERY_THREADS);
+        if let Some(b) = shared_baseline {
+            return (sids.into_iter().map(|sid| (sid, b)).collect(), complete);
+        }
+        // Per-thread baselines concurrently: sequential history reads
+        // would add a round-trip per thread to every session-less send.
+        let histories =
+            futures_util::future::join_all(sids.iter().map(|sid| self.history(Some(sid), 50)))
+                .await;
+        let mut candidates = Vec::new();
+        for (sid, history) in sids.into_iter().zip(histories) {
+            match history {
+                Ok(events) => {
+                    let baseline = events.iter().map(event_seq).max().unwrap_or(0);
+                    candidates.push((sid, baseline));
+                }
+                Err(_) => complete = false,
+            }
+        }
+        (candidates, complete)
+    }
+
+    /// One discovery scan over candidate threads. With a prompt (send
+    /// path) the thread is proven by the prompt event recorded after
+    /// that thread's pre-send baseline, and only over a provably
+    /// complete candidate set with every history readable this scan;
+    /// without one (bare wait) the earliest completed reply after the
+    /// shared baseline wins. Ambiguous prompt matches (same prompt
+    /// landed in two threads) resolve to nothing rather than guessing.
+    async fn discover_thread(
+        &self,
+        candidates: &[(String, i64)],
+        prompt: Option<&str>,
+        candidates_complete: bool,
+    ) -> Option<(String, i64)> {
+        if prompt.is_some() && !candidates_complete {
+            // Uniqueness over a subset proves nothing; do not even
+            // scan (B4).
+            return None;
+        }
+        let histories = futures_util::future::join_all(
+            candidates
+                .iter()
+                .map(|(sid, _)| self.history(Some(sid), 50)),
+        )
+        .await;
+        let mut scans: Vec<(String, i64, Vec<Value>)> = Vec::new();
+        let mut scan_errors = 0usize;
+        for ((sid, baseline), history) in candidates.iter().zip(histories) {
+            match history {
+                Ok(events) => scans.push((sid.clone(), *baseline, events)),
+                Err(_) => scan_errors += 1,
+            }
+        }
+        resolve_discovery(&scans, prompt, candidates_complete, scan_errors)
+    }
+
     pub async fn wait_reply(
         &self,
         session_id: Option<&str>,
@@ -716,17 +999,233 @@ impl MuseClient {
         download_media: bool,
         download_dir: Option<&Path>,
     ) -> Result<Value, MusedError> {
+        let session_id = session_id.map(str::trim).filter(|s| !s.is_empty());
+        // Without a session there is no single history to poll: the
+        // unscoped history does not reliably name the thread the turn
+        // landed in (live 2026-12-27: reply in the main thread, wait
+        // hung the full timeout and echoed session_id:null). Discover
+        // the thread from the reply itself instead.
+        let discovery = if session_id.is_none() {
+            let (candidates, complete) = self.thread_candidates(Some(baseline)).await;
+            Some(ThreadDiscovery {
+                prompt: None,
+                candidates,
+                complete,
+                shared_baseline: baseline,
+            })
+        } else {
+            None
+        };
+        self.wait_reply_inner(
+            session_id,
+            baseline,
+            timeout,
+            poll_interval,
+            download_media,
+            download_dir,
+            discovery,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_reply_inner(
+        &self,
+        session_id: Option<&str>,
+        baseline: i64,
+        timeout: Duration,
+        poll_interval: Duration,
+        download_media: bool,
+        download_dir: Option<&Path>,
+        mut discovery: Option<ThreadDiscovery>,
+        prompt: Option<String>,
+    ) -> Result<Value, MusedError> {
         let gw = self.gateway(None, None).await?;
         let start = Instant::now();
         let deadline = start + timeout;
         let interval = poll_interval.max(Duration::from_millis(5));
+        let mut effective_session: Option<String> = session_id.map(str::to_string);
+        let mut effective_baseline = baseline;
         let mut last_commentary_seq = baseline;
         let mut last_commentary: Option<String> = None;
         let mut partial_text = String::new();
+        let debug_wait = debug_wait_enabled();
+        let mut poll_no: u64 = 0;
 
         loop {
-            let events = self.history(session_id, 50).await?;
-            if let Some(reply) = collect_turn_reply(&events, baseline) {
+            // No session yet: prove which thread this turn is in
+            // before collecting anything. Collecting from the
+            // unscoped history first could take another thread's
+            // reply (or be vetoed by its streaming tail) — the
+            // cross-thread leak this discovery exists to prevent.
+            if effective_session.is_none() {
+                if let Some(disc) = discovery.as_mut() {
+                    if disc.candidates.is_empty() {
+                        let (candidates, complete) =
+                            self.thread_candidates(Some(disc.shared_baseline)).await;
+                        disc.candidates = candidates;
+                        disc.complete = complete;
+                    }
+                    if !disc.candidates.is_empty() {
+                        if let Some((sid, thread_baseline)) = self
+                            .discover_thread(
+                                &disc.candidates,
+                                disc.prompt.as_deref(),
+                                disc.complete,
+                            )
+                            .await
+                        {
+                            effective_session = Some(sid);
+                            effective_baseline = thread_baseline;
+                            last_commentary_seq = thread_baseline;
+                            discovery = None;
+                            if debug_wait {
+                                eprintln!(
+                                    "[mused-wait] discovery resolved baseline={effective_baseline}"
+                                );
+                            }
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Ok(still_running(
+                                &effective_session,
+                                effective_baseline,
+                                &partial_text,
+                                &last_commentary,
+                                start,
+                            ));
+                        }
+                        tokio::time::sleep(interval.min(deadline - now)).await;
+                        continue;
+                    }
+                    if disc.prompt.is_some() {
+                        // Prompt discovery unresolved and no candidates
+                        // to prove it with (threads list failing): never
+                        // fall through to the unscoped history, where a
+                        // reply segment interleaved from another thread
+                        // could be taken as ours before any prompt
+                        // proof (verifier-final B4). Keep rebuilding
+                        // candidates until the deadline, then report
+                        // still_running with session_id null.
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Ok(still_running(
+                                &effective_session,
+                                effective_baseline,
+                                &partial_text,
+                                &last_commentary,
+                                start,
+                            ));
+                        }
+                        tokio::time::sleep(interval.min(deadline - now)).await;
+                        continue;
+                    }
+                    // Bare wait, candidates still empty (threads list
+                    // failing): fall through to the unscoped history
+                    // and take its earliest reply after the baseline,
+                    // exactly as before discovery existed.
+                }
+            }
+
+            // Primary window is limit 50 — the size discovery and
+            // the CLI provably read live. A limit-200-only poll
+            // (round 2's "deep window") never recognized the
+            // completed reply in round 3 while limit 50/30 reads
+            // of the same thread showed prompt and final plainly,
+            // so the deep window is now only a supplement: when
+            // the primary window does not collect, merge a
+            // limit-200 read (busy thread: prompt/final may have
+            // slid past 50 events) and collect again. A failed
+            // supplementary read never fails the wait.
+            poll_no += 1;
+            let mut events = self.history(effective_session.as_deref(), 50).await?;
+            let primary_summary = debug_window_summary("primary", &events);
+            let mut deep_summary = String::from("deep=skipped");
+            let mut reply = collect_wait_reply(
+                &events,
+                effective_baseline,
+                prompt.as_deref(),
+                effective_session.is_some(),
+            );
+            if reply.is_none() && effective_session.is_some() {
+                match self.history(effective_session.as_deref(), 200).await {
+                    Ok(deep) => {
+                        deep_summary = debug_window_summary("deep", &deep);
+                        events = merge_history_windows(events, deep);
+                        reply = collect_wait_reply(
+                            &events,
+                            effective_baseline,
+                            prompt.as_deref(),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        deep_summary = format!("deep=error:{e}");
+                    }
+                }
+            }
+            if debug_wait {
+                let prompt_seq = prompt
+                    .as_deref()
+                    .and_then(|p| find_prompt_event(&events, effective_baseline, p));
+                let decision = match &reply {
+                    Some(r) => format!(
+                        "completed seq={}",
+                        r.get("seq").and_then(|v| v.as_i64()).unwrap_or(0)
+                    ),
+                    None => "none".to_string(),
+                };
+                eprintln!(
+                    "[mused-wait] poll={poll_no} baseline={effective_baseline} \
+                     session_known={} {primary_summary} {deep_summary} \
+                     prompt_seq={} decision={decision}",
+                    effective_session.is_some(),
+                    prompt_seq.map_or_else(|| "-".to_string(), |s| s.to_string()),
+                );
+                // Segment context for the per-event classes: the
+                // prompt event's ids, and whether the event sits in
+                // the anchored segment after it (before the next
+                // user message) — the same context collect used.
+                let prompt_ids: Vec<String> = prompt_seq
+                    .and_then(|ps| {
+                        events.iter().find(|ev| {
+                            event_seq(ev) == ps
+                                && ev.get("event_name").and_then(|v| v.as_str())
+                                    == Some("message.user")
+                        })
+                    })
+                    .map(event_message_ids)
+                    .unwrap_or_default();
+                let segment_end = prompt_seq.and_then(|ps| {
+                    events
+                        .iter()
+                        .filter(|ev| {
+                            ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
+                                && event_seq(ev) > ps
+                        })
+                        .map(event_seq)
+                        .min()
+                });
+                let post_baseline: Vec<&Value> = events
+                    .iter()
+                    .filter(|ev| event_seq(ev) > effective_baseline)
+                    .collect();
+                for ev in post_baseline.iter().take(30) {
+                    let seq = event_seq(ev);
+                    let anchored = prompt_seq
+                        .is_some_and(|ps| seq > ps && segment_end.is_none_or(|end| seq < end));
+                    eprintln!(
+                        "[mused-wait]   {}",
+                        debug_event_classification(ev, effective_baseline, &prompt_ids, anchored,)
+                    );
+                }
+                if post_baseline.len() > 30 {
+                    eprintln!("[mused-wait]   ... (more post-baseline events truncated)");
+                }
+            }
+            if let Some(reply) = reply {
                 let choices_map: HashMap<String, Vec<String>> = reply
                     .get("choices")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -738,12 +1237,21 @@ impl MuseClient {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
+                // Report (and download under) the real session: the
+                // one we waited on, or the one the reply events name
+                // when the caller never gave one.
+                let resolved_session = effective_session.clone().or_else(|| {
+                    reply
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
                 if download_media && !resources.is_empty() {
                     let dl_dir = download_dir.unwrap_or(self.paths.download_dir.as_path());
                     resources = download_reply_resources(
                         &gw,
                         &resources,
-                        session_id,
+                        resolved_session.as_deref(),
                         Some(dl_dir),
                         None,
                         self.env.as_ref(),
@@ -752,9 +1260,9 @@ impl MuseClient {
                 }
                 return Ok(json!({
                     "status": "completed",
-                    "session_id": session_id,
+                    "session_id": resolved_session,
                     "seq": reply["seq"],
-                    "baseline": baseline,
+                    "baseline": effective_baseline,
                     "text": rendered_text,
                     "choices": choices_map,
                     "resources": resources,
@@ -764,33 +1272,34 @@ impl MuseClient {
             if let Some((seq, text)) = latest_commentary_after(&events, last_commentary_seq) {
                 last_commentary_seq = seq;
                 last_commentary = Some(text);
-            } else if let Some((_, partial)) = latest_streaming_reply(&events, baseline) {
+            } else if let Some((_, partial)) = latest_streaming_reply(&events, effective_baseline) {
                 partial_text = partial;
             }
 
             let now = Instant::now();
             if now >= deadline {
-                return Ok(json!({
-                    "status": "still_running",
-                    "session_id": session_id,
-                    "baseline": baseline,
-                    "partial_text": partial_text,
-                    "last_commentary": last_commentary,
-                    "elapsed_seconds": (now - start).as_secs_f64(),
-                }));
+                return Ok(still_running(
+                    &effective_session,
+                    effective_baseline,
+                    &partial_text,
+                    &last_commentary,
+                    start,
+                ));
             }
             tokio::time::sleep(interval.min(deadline - now)).await;
         }
     }
 
-    pub async fn send(&self, message: &str, opts: SendOptions) -> Result<Value, MusedError> {
+    pub async fn send(&self, message: &str, mut opts: SendOptions) -> Result<Value, MusedError> {
+        // A blank session_id is no session, not a thread named "".
+        opts.session_id = opts
+            .session_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let gw = self.gateway(None, None).await?;
         let prior = self.history(opts.session_id.as_deref(), 10).await?;
-        let baseline = prior
-            .iter()
-            .filter_map(|ev| ev.get("seq").and_then(|v| v.as_i64()))
-            .max()
-            .unwrap_or(0);
+        let baseline = prior.iter().map(event_seq).max().unwrap_or(0);
 
         let mut uploaded = Vec::new();
         let mut notes = Vec::new();
@@ -819,7 +1328,25 @@ impl MuseClient {
             format!("{message}\n\n{}", notes.join("\n"))
         };
 
-        let mut body = json!({ "message": prompt_text });
+        // Session-less send: snapshot every candidate thread's
+        // baseline *before* dispatch, so the prompt event recorded
+        // afterwards proves which thread (the main thread, live)
+        // actually received it. Without this the wait polled the
+        // unscoped history, never recognized the reply, and echoed
+        // session_id:null after the full timeout.
+        let discovery = if opts.session_id.is_none() {
+            let (candidates, complete) = self.thread_candidates(None).await;
+            Some(ThreadDiscovery {
+                prompt: Some(prompt_text.clone()),
+                candidates,
+                complete,
+                shared_baseline: baseline,
+            })
+        } else {
+            None
+        };
+
+        let mut body = json!({ "message": prompt_text.clone() });
         if let Some(sid) = &opts.session_id {
             body["session_id"] = Value::String(sid.clone());
         }
@@ -833,22 +1360,37 @@ impl MuseClient {
         .await?;
 
         if !opts.wait || opts.timeout.is_zero() {
+            // Best-effort one-shot resolution so follow-up
+            // wait_reply/approve calls get the real session + the
+            // baseline cursor for that thread.
+            let (session_id, baseline) = match &discovery {
+                Some(disc) => match self
+                    .discover_thread(&disc.candidates, disc.prompt.as_deref(), disc.complete)
+                    .await
+                {
+                    Some((sid, thread_baseline)) => (Some(sid), thread_baseline),
+                    None => (opts.session_id.clone(), baseline),
+                },
+                None => (opts.session_id.clone(), baseline),
+            };
             return Ok(json!({
                 "status": "still_running",
-                "session_id": opts.session_id,
+                "session_id": session_id,
                 "baseline": baseline,
                 "uploaded": uploaded,
             }));
         }
 
         let mut res = self
-            .wait_reply(
+            .wait_reply_inner(
                 opts.session_id.as_deref(),
                 baseline,
                 opts.timeout,
                 opts.poll_interval,
                 opts.download_media,
                 opts.download_dir.as_deref(),
+                discovery,
+                Some(prompt_text),
             )
             .await?;
         res["uploaded"] = Value::Array(uploaded);
@@ -1411,5 +1953,267 @@ impl MuseClient {
             .request(method, path_params, body, query, timeout)
             .await?;
         Ok(if redact { redact_sensitive(&res) } else { res })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(seq: i64, text: &str) -> Value {
+        json!({
+            "seq": seq,
+            "event_name": "message.user",
+            "payload": { "display_text": text }
+        })
+    }
+
+    fn assistant(seq: i64, text: &str) -> Value {
+        json!({
+            "seq": seq,
+            "event_name": "message.assistant",
+            "payload": { "display_text": text, "display_text_ready": true }
+        })
+    }
+
+    #[test]
+    fn prompt_discovery_picks_thread_where_prompt_landed_after_baseline() {
+        // Live shape: prompt went to the main thread (baseline 1272,
+        // user event 1273, reply 1274); another thread holds an older
+        // identical prompt at/below its own baseline and must not win.
+        let scans = vec![
+            (
+                "thread-other".to_string(),
+                900,
+                vec![user(900, "draw a red circle"), assistant(901, "old")],
+            ),
+            (
+                "thread-main".to_string(),
+                1272,
+                vec![
+                    user(1273, "draw a red circle"),
+                    assistant(1274, "IMAGE-DONE"),
+                ],
+            ),
+        ];
+        assert_eq!(
+            pick_prompt_thread(&scans, "draw a red circle"),
+            Some(("thread-main".to_string(), 1272))
+        );
+        // Not landed anywhere yet: no guess.
+        assert_eq!(pick_prompt_thread(&scans, "another prompt"), None);
+        // Same prompt landed in two threads after both baselines:
+        // ambiguous, resolve to nothing rather than guessing.
+        let ambiguous = vec![
+            ("a".to_string(), 10, vec![user(11, "hi")]),
+            ("b".to_string(), 20, vec![user(21, "hi")]),
+        ];
+        assert_eq!(pick_prompt_thread(&ambiguous, "hi"), None);
+    }
+
+    #[test]
+    fn discovery_candidates_report_completeness() {
+        // Verifier-final B4: the cap and dropped threads must be
+        // visible as an incomplete set, not silently subsetted.
+        let threads: Vec<Value> = (0..26)
+            .map(|i| json!({ "session_id": format!("s{i}") }))
+            .collect();
+        let (sids, complete) = candidate_sids(&threads, 25);
+        assert_eq!(sids.len(), 25);
+        assert!(!complete, "26 threads over a 25 cap is a subset");
+
+        let (sids, complete) = candidate_sids(&threads[..25], 25);
+        assert_eq!(sids.len(), 25);
+        assert!(complete, "exactly at the cap is provably complete");
+
+        // A thread naming no session id cannot be scanned: incomplete.
+        let (sids, complete) = candidate_sids(
+            &[json!({ "session_id": "s1" }), json!({ "title": "no id" })],
+            25,
+        );
+        assert_eq!(sids, vec!["s1".to_string()]);
+        assert!(!complete);
+
+        // Duplicate listings of one thread do not fake ambiguity.
+        let (sids, complete) =
+            candidate_sids(&[json!({ "session_id": "s1" }), json!({ "id": "s1" })], 25);
+        assert_eq!(sids, vec!["s1".to_string()]);
+        assert!(complete);
+    }
+
+    #[test]
+    fn prompt_discovery_never_resolves_from_an_incomplete_subset() {
+        // Verifier-final B4 scenario: the real target is outside the
+        // readable subset; another thread records the same generic
+        // prompt after its baseline and looks unique among the subset.
+        let scans = vec![("thread-other".to_string(), 20, vec![user(21, "hi")])];
+        assert_eq!(
+            resolve_discovery(&scans, Some("hi"), true, 0),
+            Some(("thread-other".to_string(), 20)),
+            "complete set, clean scan: unique prompt resolves"
+        );
+        assert_eq!(
+            resolve_discovery(&scans, Some("hi"), false, 0),
+            None,
+            "incomplete candidate set must not resolve"
+        );
+        assert_eq!(
+            resolve_discovery(&scans, Some("hi"), true, 1),
+            None,
+            "a failed history read this scan must not resolve"
+        );
+        // Bare wait keeps its documented earliest-reply semantics
+        // over readable candidates.
+        let scans = vec![(
+            "thread-main".to_string(),
+            10,
+            vec![user(11, "x"), assistant(12, "done")],
+        )];
+        assert_eq!(
+            resolve_discovery(&scans, None, false, 1),
+            Some(("thread-main".to_string(), 10))
+        );
+    }
+
+    #[test]
+    fn earliest_reply_discovery_picks_first_reply_after_global_baseline() {
+        let scans = vec![
+            (
+                "thread-late".to_string(),
+                1062,
+                vec![user(1300, "x"), assistant(1301, "late")],
+            ),
+            (
+                "thread-main".to_string(),
+                1062,
+                vec![user(1273, "draw"), assistant(1274, "IMAGE-DONE")],
+            ),
+            ("thread-quiet".to_string(), 1062, vec![user(1200, "y")]),
+        ];
+        assert_eq!(
+            pick_earliest_reply_thread(&scans),
+            Some(("thread-main".to_string(), 1062))
+        );
+        // Reply at/below the baseline is not the waited turn.
+        let stale = vec![(
+            "thread-main".to_string(),
+            1274,
+            vec![assistant(1274, "IMAGE-DONE")],
+        )];
+        assert_eq!(pick_earliest_reply_thread(&stale), None);
+    }
+
+    #[test]
+    fn wait_collect_anchors_to_our_prompt_segment() {
+        // Live round-2 shape in the discovered main thread:
+        // baseline 1281, our prompt, completed reply 1347, then
+        // later work streaming in the same thread. Only the reply
+        // answering our prompt is collected.
+        let prompt = "Reply with exactly: SEND-NOSESSION-OK";
+        let events = vec![
+            assistant(1290, "previous turn final"),
+            user(1346, prompt),
+            json!({
+                "seq": 1347, "chat_event_seq": 1347,
+                "event_name": "message.assistant",
+                "content": "SEND-NOSESSION-OK", "status": "completed"
+            }),
+            json!({
+                "seq": 1348, "event_name": "message.assistant",
+                "payload": {
+                    "display_text": "later work streaming",
+                    "metadata": { "streaming": true }
+                }
+            }),
+        ];
+        let reply = collect_wait_reply(&events, 1281, Some(prompt), true)
+            .expect("anchored completed reply");
+        assert_eq!(reply["text"], json!("SEND-NOSESSION-OK"));
+        assert_eq!(reply["seq"], json!(1347));
+
+        // Prompt not landed yet: a previous turn's final after the
+        // baseline must not leak in while we wait for our prompt
+        // to be recorded.
+        let not_landed = vec![assistant(1290, "previous turn final")];
+        assert!(collect_wait_reply(&not_landed, 1281, Some(prompt), true).is_none());
+        // Nor may an unproven (unscoped) window collect unanchored.
+        assert!(collect_wait_reply(&not_landed, 1281, Some(prompt), false).is_none());
+
+        // Prompt aged out of a full window in a proven session:
+        // fall back to the segment logic instead of hanging.
+        let mut aged: Vec<Value> = (0..49)
+            .map(|i| {
+                json!({
+                    "seq": 1300 + i, "event_name": "delta.text",
+                    "payload": { "text": "x" }
+                })
+            })
+            .collect();
+        aged.push(json!({
+            "seq": 1347, "event_name": "message.assistant",
+            "content": "SEND-NOSESSION-OK", "status": "completed"
+        }));
+        assert!(prompt_aged_out(&aged, 1281));
+        let reply =
+            collect_wait_reply(&aged, 1281, Some(prompt), true).expect("aged-out prompt fallback");
+        assert_eq!(reply["text"], json!("SEND-NOSESSION-OK"));
+        // Same window, session not proven: no fallback, no leak.
+        assert!(collect_wait_reply(&aged, 1281, Some(prompt), false).is_none());
+        // Window not full or not slid past baseline: not aged out.
+        assert!(!prompt_aged_out(&aged[..10], 1281));
+        assert!(!prompt_aged_out(&aged, 1350));
+    }
+
+    #[test]
+    fn wait_collect_merged_windows_round3() {
+        // Live round 3: baseline 1358, prompt 1361, completed
+        // final 1362 — visible in limit-50/30 reads, never
+        // collected by the limit-200-only wait poll. The wait now
+        // merges both windows; whichever window actually carries
+        // prompt+final, the merged collect must recognize it, and
+        // the primary window's shape wins on duplicates.
+        let prompt = "Reply with exactly: SEND-NOSESSION-FINAL-OK";
+        let old_segment = vec![user(1357, "older prompt"), assistant(1358, "older reply")];
+        let turn = vec![
+            user(1361, prompt),
+            json!({
+                "seq": 1362, "event_name": "message.assistant",
+                "payload": { "content": "SEND-NOSESSION-FINAL-OK", "status": "completed" }
+            }),
+        ];
+
+        // Deep window empty/stale (the round-3 suspicion): primary
+        // alone collects through the merge.
+        let mut primary = old_segment.clone();
+        primary.extend(turn.clone());
+        let merged = merge_history_windows(primary, old_segment.clone());
+        let reply =
+            collect_wait_reply(&merged, 1358, Some(prompt), true).expect("primary window final");
+        assert_eq!(reply["text"], json!("SEND-NOSESSION-FINAL-OK"));
+        assert_eq!(reply["seq"], json!(1362));
+
+        // Primary window slid past the turn (busy thread): deep
+        // window supplies prompt+final.
+        let merged = merge_history_windows(old_segment.clone(), {
+            let mut deep = old_segment.clone();
+            deep.extend(turn.clone());
+            deep
+        });
+        let reply =
+            collect_wait_reply(&merged, 1358, Some(prompt), true).expect("deep window final");
+        assert_eq!(reply["seq"], json!(1362));
+
+        // Duplicate seq keeps the primary shape: a summary-shaped
+        // deep copy of the final must not shadow the full one.
+        let summary_final = vec![json!({
+            "seq": 1362, "event_name": "message.assistant", "payload": {}
+        })];
+        let mut primary = vec![user(1361, prompt)];
+        primary.extend(turn[1..].iter().cloned());
+        let merged = merge_history_windows(primary, summary_final);
+        assert_eq!(merged.len(), 2);
+        let reply =
+            collect_wait_reply(&merged, 1358, Some(prompt), true).expect("primary shape wins");
+        assert_eq!(reply["text"], json!("SEND-NOSESSION-FINAL-OK"));
     }
 }

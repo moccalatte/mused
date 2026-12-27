@@ -920,7 +920,7 @@ pub fn extract_history_events(
         .into_iter()
         .filter(|ev| ev.is_object())
         .filter(|ev| {
-            let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+            let seq = event_seq(ev);
             if seq > max_seq {
                 max_seq = seq;
             }
@@ -931,7 +931,7 @@ pub fn extract_history_events(
         })
         .collect();
 
-    events.sort_by_key(|ev| ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
+    events.sort_by_key(event_seq);
     (events, max_seq)
 }
 
@@ -949,88 +949,323 @@ fn is_terminal_reply_status(status: &str) -> bool {
     )
 }
 
-fn is_non_commentary_assistant(ev: &Value, baseline: i64) -> bool {
+/// History seq of an event: `seq`, falling back to `chat_event_seq`
+/// (top-level or in the payload) when `seq` is absent. Live history
+/// carries both with the same value; stream events carry a different
+/// outer seq, so `seq` always wins when present.
+pub fn event_seq(ev: &Value) -> i64 {
+    ev.get("seq")
+        .and_then(|v| v.as_i64())
+        .or_else(|| ev.get("chat_event_seq").and_then(|v| v.as_i64()))
+        .or_else(|| {
+            ev.get("payload")
+                .and_then(|p| p.get("chat_event_seq"))
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or(0)
+}
+
+/// Field from the payload or, for flat history events, the top level.
+/// Live `chat.history` replies carry `content`/`status`/
+/// `chat_event_seq` flat on the event in some shapes and nested
+/// under `payload` in others (2026-12-27 retest: seq 1347,
+/// content "SEND-NOSESSION-OK", status "completed"); checking only
+/// the payload made a completed reply invisible to the wait.
+fn payload_or_top<'a>(ev: &'a Value, key: &str) -> Option<&'a Value> {
+    ev.get("payload")
+        .and_then(|p| p.get(key))
+        .or_else(|| ev.get(key))
+}
+
+fn metadata_flag(ev: &Value, key: &str) -> bool {
+    let p = ev.get("payload").unwrap_or(&Value::Null);
+    [p, ev].iter().any(|obj| {
+        obj.get("metadata")
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || obj.get(key).and_then(|v| v.as_bool()) == Some(true)
+    })
+}
+
+fn reply_status(ev: &Value) -> Option<&str> {
+    payload_or_top(ev, "status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// A message id as a comparable string: non-empty strings (trimmed)
+/// and integers. Anything else is not a readable id.
+fn normalized_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        Value::Number(n) => n.as_i64().map(|i| i.to_string()),
+        _ => None,
+    }
+}
+
+/// Candidate ids naming this event's own message, for matching a
+/// reply's `reply_to_message_id` against the prompt it answers.
+/// History shapes vary (flat vs payload-nested, `message_id` vs
+/// `id`), and no recorded fixture pins which field the user prompt
+/// event carries, so every plausible location is a candidate: a
+/// `reply_to` matching any of them names this prompt, and matching
+/// none of a non-empty set names some other message.
+pub fn event_message_ids(ev: &Value) -> Vec<String> {
+    let p = ev.get("payload").unwrap_or(&Value::Null);
+    let containers = [
+        ev,
+        p,
+        ev.get("message").unwrap_or(&Value::Null),
+        p.get("message").unwrap_or(&Value::Null),
+    ];
+    let mut ids: Vec<String> = Vec::new();
+    for container in containers {
+        for key in ["message_id", "id"] {
+            if let Some(id) = container.get(key).and_then(normalized_id) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// The `reply_to_message_id` an assistant event carries, if any.
+/// Null / empty means absent; a present but non-scalar value cannot
+/// be compared against the prompt's ids.
+enum ReplyTo {
+    Absent,
+    Id(String),
+    Uncomparable,
+}
+
+fn reply_to(ev: &Value) -> ReplyTo {
+    let p = ev.get("payload").unwrap_or(&Value::Null);
+    let raw = ev
+        .get("reply_to_message_id")
+        .or_else(|| p.get("reply_to_message_id"));
+    match raw {
+        None | Some(Value::Null) => ReplyTo::Absent,
+        Some(v) => match normalized_id(v) {
+            Some(id) => ReplyTo::Id(id),
+            // An empty/blank string names nothing: absent, not a
+            // thread reply. Other non-scalars are present but
+            // unreadable.
+            None if v.as_str().is_some() => ReplyTo::Absent,
+            None => ReplyTo::Uncomparable,
+        },
+    }
+}
+
+/// Terminal marker on the event itself, without the reply vetoes:
+/// a terminal status, or display text marked ready.
+fn has_terminal_marker(ev: &Value) -> bool {
+    reply_status(ev).is_some_and(is_terminal_reply_status)
+        || payload_or_top(ev, "display_text_ready").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// What a reply segment knows about the prompt it answers, for the
+/// `reply_to_message_id` veto.
+///
+/// A main-thread final normally carries `reply_to_message_id`
+/// naming the user prompt, with no `is_thread` (live 2026-12-27:
+/// prompt seq 1371, completed final seq 1372, vetoed for the full
+/// wait). The veto exists so a thread reply answering some other
+/// message cannot leak into this turn, so ownership decides:
+///
+/// - `reply_to` matches the segment prompt's id: strongest proof
+///   the final answers that prompt — accept, anchored or not.
+/// - `reply_to` names a different message than the prompt's
+///   readable ids: a foreign thread reply — veto, always.
+/// - Ownership unreadable (prompt carries no readable id, or
+///   `reply_to` is not comparable): only an anchored segment —
+///   the exact prompt proven in this thread, final after it and
+///   before the next user message — plus a terminal marker is
+///   enough. That is the normal live shape, so failing closed
+///   here would keep the send wait broken whenever the prompt
+///   event's id field is absent or renamed. The leak it risks is
+///   narrow: a terminal, non-commentary, non-proactive thread
+///   final interleaved inside our segment before the next user
+///   message. Non-terminal or unanchored unknown ownership stays
+///   vetoed (fail-closed): a streaming thread reply must not
+///   surface as this turn, and an unanchored segment is not proof
+///   the turn is ours.
+#[derive(Clone, Copy)]
+struct SegmentReplyContext<'a> {
+    prompt_ids: &'a [String],
+    anchored: bool,
+}
+
+const NO_SEGMENT_CONTEXT: SegmentReplyContext<'static> = SegmentReplyContext {
+    prompt_ids: &[],
+    anchored: false,
+};
+
+impl SegmentReplyContext<'_> {
+    fn reply_to_vetoed(&self, ev: &Value) -> bool {
+        let reply_to = reply_to(ev);
+        if matches!(reply_to, ReplyTo::Absent) {
+            return false;
+        }
+        // Pre-existing allowance: an explicitly threaded reply was
+        // never vetoed; only the unmarked shape was.
+        if payload_or_top(ev, "is_thread")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        match reply_to {
+            ReplyTo::Absent => false,
+            ReplyTo::Id(id) if self.prompt_ids.contains(&id) => false,
+            ReplyTo::Id(_) if !self.prompt_ids.is_empty() => true,
+            _ => !(self.anchored && has_terminal_marker(ev)),
+        }
+    }
+}
+
+fn is_non_commentary_assistant_ctx(
+    ev: &Value,
+    baseline: i64,
+    ctx: SegmentReplyContext<'_>,
+) -> bool {
     if ev.get("event_name").and_then(|v| v.as_str()) != Some("message.assistant") {
         return false;
     }
-    if ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) <= baseline {
+    if event_seq(ev) <= baseline {
         return false;
     }
     let p = ev.get("payload").unwrap_or(&Value::Null);
-    if is_commentary_payload(p) {
+    if is_commentary_payload(p) || is_commentary_payload(ev) {
         return false;
     }
-    if p.get("metadata")
-        .and_then(|m| m.get("proactive"))
-        .and_then(|v| v.as_bool())
-        == Some(true)
+    if metadata_flag(ev, "proactive") {
+        return false;
+    }
+    !ctx.reply_to_vetoed(ev)
+}
+
+fn is_streaming_reply_ctx(ev: &Value, baseline: i64, ctx: SegmentReplyContext<'_>) -> bool {
+    if !is_non_commentary_assistant_ctx(ev, baseline, ctx) {
+        return false;
+    }
+    // A terminal status is the last word on this message: a stale
+    // streaming flag beside it must not resurrect the veto.
+    if let Some(status) = reply_status(ev) {
+        return !is_terminal_reply_status(status);
+    }
+    metadata_flag(ev, "streaming")
+}
+
+/// Streaming reply with no segment context: a `reply_to_message_id`
+/// final is vetoed, since nothing here proves which prompt it
+/// answers. Segment collection uses the context-aware variant.
+pub fn is_streaming_reply(ev: &Value, baseline: i64) -> bool {
+    is_streaming_reply_ctx(ev, baseline, NO_SEGMENT_CONTEXT)
+}
+
+fn is_reply_ctx(ev: &Value, baseline: i64, ctx: SegmentReplyContext<'_>) -> bool {
+    if !is_non_commentary_assistant_ctx(ev, baseline, ctx)
+        || is_streaming_reply_ctx(ev, baseline, ctx)
     {
         return false;
     }
-    let reply_to = ev
-        .get("reply_to_message_id")
-        .or_else(|| p.get("reply_to_message_id"));
-    let is_thread = p
-        .get("is_thread")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    !(reply_to.is_some_and(|v| !v.is_null()) && !is_thread)
-}
-
-pub fn is_streaming_reply(ev: &Value, baseline: i64) -> bool {
-    if !is_non_commentary_assistant(ev, baseline) {
+    if event_text(ev).is_empty() {
         return false;
     }
-    let p = ev.get("payload").unwrap_or(&Value::Null);
-    let streaming = p
-        .get("metadata")
-        .and_then(|m| m.get("streaming"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || p.get("streaming")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        || ev
-            .get("streaming")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-    if streaming {
-        return true;
-    }
-    if let Some(status) = p.get("status").and_then(|v| v.as_str()) {
-        if !status.trim().is_empty() && !is_terminal_reply_status(status) {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn is_reply(ev: &Value, baseline: i64) -> bool {
-    if !is_non_commentary_assistant(ev, baseline) || is_streaming_reply(ev, baseline) {
-        return false;
-    }
-    let p = ev.get("payload").unwrap_or(&Value::Null);
-    let has_text = p
-        .get("display_text")
-        .or_else(|| p.get("content"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty());
-    if !has_text {
-        return false;
-    }
-    if let Some(ready) = p.get("display_text_ready").and_then(|v| v.as_bool()) {
-        if !ready {
+    // A terminal status is the server's last word that the message
+    // is finished; a stale display_text_ready=false beside it must
+    // not veto the completed reply (live round 3: completed final
+    // in history, wait still_running for the full timeout). The
+    // flag only vetoes while no terminal status has landed.
+    if let Some(ready) = payload_or_top(ev, "display_text_ready").and_then(|v| v.as_bool()) {
+        if !ready && !reply_status(ev).is_some_and(is_terminal_reply_status) {
             return false;
         }
     }
     true
 }
 
+/// Reply with no segment context: a `reply_to_message_id` final is
+/// vetoed, since nothing here proves which prompt it answers.
+/// Segment collection uses the context-aware variant.
+pub fn is_reply(ev: &Value, baseline: i64) -> bool {
+    is_reply_ctx(ev, baseline, NO_SEGMENT_CONTEXT)
+}
+
+/// One-line, content-free classification of a history event for
+/// opt-in wait debugging (`MUSED_DEBUG_WAIT=1`): seq, event name,
+/// reply status, and why collect would take or veto it. Never
+/// includes message text or ids, so it is safe to paste into a
+/// bug report. `prompt_ids`/`anchored` carry the segment context
+/// collect would use for this event, so the class cannot claim a
+/// `reply_to` veto that collection would not apply (or vice versa).
+pub fn debug_event_classification(
+    ev: &Value,
+    baseline: i64,
+    prompt_ids: &[String],
+    anchored: bool,
+) -> String {
+    let ctx = SegmentReplyContext {
+        prompt_ids,
+        anchored,
+    };
+    let seq = event_seq(ev);
+    let name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("-");
+    let status = reply_status(ev).unwrap_or("-");
+    let class = if seq <= baseline {
+        "pre_baseline"
+    } else if name == "message.user" {
+        "user_prompt"
+    } else if name != "message.assistant" {
+        "other"
+    } else {
+        let p = ev.get("payload").unwrap_or(&Value::Null);
+        if is_commentary_payload(p) || is_commentary_payload(ev) {
+            "veto_commentary"
+        } else if metadata_flag(ev, "proactive") {
+            "veto_proactive"
+        } else if ctx.reply_to_vetoed(ev) {
+            "veto_reply_to"
+        } else if is_streaming_reply_ctx(ev, baseline, ctx) {
+            "streaming"
+        } else if event_text(ev).is_empty() {
+            "veto_empty_text"
+        } else if payload_or_top(ev, "display_text_ready").and_then(|v| v.as_bool()) == Some(false)
+            && !reply_status(ev).is_some_and(is_terminal_reply_status)
+        {
+            "veto_display_not_ready"
+        } else if is_terminal_reply_ctx(ev, baseline, ctx) {
+            "reply_terminal"
+        } else if is_reply_ctx(ev, baseline, ctx) {
+            "reply_non_terminal"
+        } else {
+            "veto_other"
+        }
+    };
+    format!("seq={seq} name={name} status={status} class={class}")
+}
+
+/// A reply the server has explicitly finished: terminal status
+/// (`completed` & friends) or display text marked ready. Later
+/// streaming/commentary in the thread is subsequent work, not a
+/// continuation of this message, so it cannot veto completion.
+fn is_terminal_reply_ctx(ev: &Value, baseline: i64, ctx: SegmentReplyContext<'_>) -> bool {
+    is_reply_ctx(ev, baseline, ctx) && has_terminal_marker(ev)
+}
+
 pub fn event_text(ev: &Value) -> String {
     let p = ev.get("payload").unwrap_or(&Value::Null);
     p.get("display_text")
-        .or_else(|| p.get("content"))
         .or_else(|| ev.get("display_text"))
+        .or_else(|| p.get("content"))
+        .or_else(|| ev.get("content"))
         .or_else(|| ev.get("text"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -1039,22 +1274,24 @@ pub fn event_text(ev: &Value) -> String {
 
 pub fn latest_streaming_reply(events: &[Value], baseline: i64) -> Option<(i64, String)> {
     let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
-    ordered.sort_by_key(|e| e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
+    ordered.sort_by_key(|e| event_seq(e));
 
+    // Partial text of the latest turn segment after the baseline: a
+    // new user message starts a new segment, so an earlier segment's
+    // streaming tail neither hides nor contaminates the current one
+    // (live: partial_text stayed "" while the main thread worked on).
     let mut parts = Vec::new();
     let mut streaming_seq = None;
-    let mut seen_assistant = false;
 
     for ev in ordered {
-        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+        let seq = event_seq(ev);
         if seq <= baseline {
             continue;
         }
-        if ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user") && seen_assistant {
-            break;
-        }
-        if is_non_commentary_assistant(ev, baseline) {
-            seen_assistant = true;
+        if ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user") {
+            parts.clear();
+            streaming_seq = None;
+            continue;
         }
         if is_streaming_reply(ev, baseline) {
             streaming_seq = Some(seq);
@@ -1079,12 +1316,12 @@ pub fn latest_commentary_after(events: &[Value], since_seq: i64) -> Option<(i64,
         if ev.get("event_name").and_then(|v| v.as_str()) != Some("message.assistant") {
             continue;
         }
-        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+        let seq = event_seq(ev);
         if seq <= best_seq {
             continue;
         }
         let p = ev.get("payload").unwrap_or(&Value::Null);
-        if !is_commentary_payload(p) {
+        if !is_commentary_payload(p) && !is_commentary_payload(ev) {
             continue;
         }
         let txt = event_text(ev).trim().to_string();
@@ -1301,58 +1538,80 @@ pub fn parse_resources(event: &Value) -> Vec<Value> {
     parsed
 }
 
-pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
-    let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
-    ordered.sort_by_key(|e| e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0));
-
-    let mut first_idx = None;
-    for (idx, ev) in ordered.iter().enumerate() {
-        if is_streaming_reply(ev, baseline) {
-            return None;
-        }
-        if is_reply(ev, baseline) {
-            first_idx = Some(idx);
-            break;
-        }
-    }
-    let first_idx = first_idx?;
-
+/// Collect one turn segment's reply: events after the segment's user
+/// prompt (or the whole post-baseline window when the prompt is at or
+/// below the baseline), up to the next `message.user`.
+///
+/// Completion rules, in order:
+/// - A terminal final (status completed / display text ready) is
+///   done. Streaming or commentary after it is later work in the
+///   thread — the busy main thread keeps working after answering a
+///   session-less send — and must neither veto the reply nor be
+///   folded into its text (live 2026-12-27 round 2: completed reply
+///   at seq 1347, wait still `still_running` after 120s).
+/// - A non-terminal final followed by streaming in an open segment
+///   may still be producing part two: keep waiting (`None`).
+/// - That same streaming tail in a segment already closed by the
+///   next user turn is stale history: the final stands.
+/// - A streaming placeholder before the final is superseded by it
+///   (media turns leave one beside the final reply; round 1).
+/// - A final carrying `reply_to_message_id` is judged against the
+///   segment prompt's ids in `ctx` (see [`SegmentReplyContext`]):
+///   naming our prompt accepts, naming another message vetoes.
+fn collect_segment_reply(
+    segment: &[&Value],
+    baseline: i64,
+    segment_closed: bool,
+    ctx: SegmentReplyContext<'_>,
+) -> Option<Value> {
     let mut turn_events: Vec<Value> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut choices: HashMap<String, Vec<String>> = HashMap::new();
+    let mut last_final_terminal = false;
+    let mut streaming_after_final = false;
 
-    let mut pre_start = 0;
-    for idx in (0..first_idx).rev() {
-        if ordered[idx].get("event_name").and_then(|v| v.as_str()) == Some("message.user") {
-            pre_start = idx + 1;
-            break;
-        }
-    }
-    for ev in &ordered[pre_start..first_idx] {
-        if ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > baseline {
-            if let Some(p) = ev.get("payload") {
-                choices.extend(extract_widget_choices(p));
-            }
-            if ev.get("event_name").and_then(|v| v.as_str()) == Some("delta.presentation") {
-                turn_events.push((*ev).clone());
-            }
-        }
-    }
-
-    for ev in &ordered[first_idx..] {
+    for ev in segment {
         let ev_name = ev.get("event_name").and_then(|v| v.as_str()).unwrap_or("");
         if ev_name == "message.user" {
             break;
         }
-        if is_streaming_reply(ev, baseline) {
-            return None;
+        if event_seq(ev) <= baseline {
+            continue;
+        }
+        if is_streaming_reply_ctx(ev, baseline, ctx) {
+            if !texts.is_empty() {
+                streaming_after_final = true;
+                // Later activity after a finished reply (or in a
+                // closed segment) is not this turn: stop here so
+                // its text/resources never leak into the reply.
+                if last_final_terminal || segment_closed {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Commentary or a presentation after a terminal final is
+        // later work starting, not this turn continuing: stop so a
+        // following final from that work is not folded in either.
+        if !texts.is_empty() && last_final_terminal {
+            let p = ev.get("payload").unwrap_or(&Value::Null);
+            let commentary = ev_name == "message.assistant"
+                && (is_commentary_payload(p) || is_commentary_payload(ev));
+            if commentary || ev_name == "delta.presentation" {
+                break;
+            }
         }
         if let Some(p) = ev.get("payload") {
             choices.extend(extract_widget_choices(p));
         }
         if ev_name == "delta.presentation" {
             turn_events.push((*ev).clone());
-        } else if is_reply(ev, baseline) {
+        } else if is_reply_ctx(ev, baseline, ctx) {
+            if streaming_after_final && last_final_terminal {
+                break;
+            }
+            last_final_terminal = is_terminal_reply_ctx(ev, baseline, ctx);
+            streaming_after_final = false;
             turn_events.push((*ev).clone());
             let txt = event_text(ev).trim().to_string();
             if !txt.is_empty() {
@@ -1361,20 +1620,136 @@ pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
         }
     }
 
-    let max_seq = turn_events
-        .iter()
-        .filter_map(|e| e.get("seq").and_then(|v| v.as_i64()))
-        .max()
-        .unwrap_or(0);
+    if texts.is_empty() {
+        return None;
+    }
+    if streaming_after_final && !last_final_terminal && !segment_closed {
+        return None;
+    }
+
+    let max_seq = turn_events.iter().map(event_seq).max().unwrap_or(0);
     let resources = parse_resources(&Value::Array(turn_events.clone()));
+    // The thread this reply actually landed in, when the reply
+    // segment's own events name it — a send/wait without a session_id
+    // must report the real session, not echo back null. Only
+    // `turn_events` may name it: falling back to any event in the
+    // history window labelled a new reply with a pre-baseline event's
+    // (another thread's) session, and the approval sweep then
+    // auto-approved against that session (verifier-final B3).
+    let session_id = turn_events.iter().find_map(event_session_id);
 
     Some(json!({
         "seq": max_seq,
+        "session_id": session_id,
         "text": texts.join("\n\n"),
         "turn_events": turn_events,
         "resources": resources,
         "choices": choices,
     }))
+}
+
+/// Collect the first completed assistant turn after `baseline`.
+///
+/// Turn segments are split at `message.user` events after the
+/// baseline. Replies before the first such prompt belong to a
+/// previous turn that was still finishing when the baseline was
+/// taken: they are skipped, never returned as this turn's reply and
+/// never allowed to veto it with their streaming tail. When no user
+/// event is after the baseline (the prompt is at/below it, or has
+/// aged out of the history window), the post-baseline window is one
+/// segment. See [`collect_segment_reply`] for completion rules.
+pub fn collect_turn_reply(events: &[Value], baseline: i64) -> Option<Value> {
+    let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
+    ordered.sort_by_key(|e| event_seq(e));
+
+    let user_idxs: Vec<usize> = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| {
+            ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
+                && event_seq(ev) > baseline
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if user_idxs.is_empty() {
+        // No prompt in the window: nothing proves a `reply_to`
+        // final answers the waited turn, so the veto stands.
+        return collect_segment_reply(&ordered, baseline, false, NO_SEGMENT_CONTEXT);
+    }
+    for (pos, &start) in user_idxs.iter().enumerate() {
+        let end = user_idxs.get(pos + 1).copied().unwrap_or(ordered.len());
+        let segment_closed = pos + 1 < user_idxs.len();
+        // Unanchored: the segment's own prompt ids are the only
+        // equivalent proof — a final naming that prompt is this
+        // segment's reply; unknown ownership stays vetoed.
+        let prompt_ids = event_message_ids(ordered[start]);
+        let ctx = SegmentReplyContext {
+            prompt_ids: &prompt_ids,
+            anchored: false,
+        };
+        if let Some(reply) =
+            collect_segment_reply(&ordered[start + 1..end], baseline, segment_closed, ctx)
+        {
+            return Some(reply);
+        }
+    }
+    None
+}
+
+/// Collect the reply to exactly `prompt`: the segment starting at
+/// the recorded user event carrying that prompt after `baseline`,
+/// ending at the next user message. This is the send path's proof
+/// that a completed reply answers our prompt — a final from an
+/// earlier or later turn in the same (busy) thread is never taken.
+/// `None` when the prompt is not in the window yet (or has aged out
+/// of it); the caller decides whether a fallback is safe.
+pub fn collect_reply_after_prompt(events: &[Value], baseline: i64, prompt: &str) -> Option<Value> {
+    let prompt_seq = find_prompt_event(events, baseline, prompt)?;
+    let mut ordered: Vec<&Value> = events.iter().filter(|e| e.is_object()).collect();
+    ordered.sort_by_key(|e| event_seq(e));
+    // The prompt event itself, not just its seq: its message ids
+    // are what a final's `reply_to_message_id` is judged against.
+    let start = ordered.iter().position(|ev| {
+        ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user")
+            && event_seq(ev) == prompt_seq
+            && event_text(ev).trim() == prompt.trim()
+    })?;
+    let end = ordered[start + 1..]
+        .iter()
+        .position(|ev| ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user"))
+        .map(|off| start + 1 + off)
+        .unwrap_or(ordered.len());
+    let prompt_ids = event_message_ids(ordered[start]);
+    let ctx = SegmentReplyContext {
+        prompt_ids: &prompt_ids,
+        anchored: true,
+    };
+    collect_segment_reply(
+        &ordered[start + 1..end],
+        baseline.max(prompt_seq),
+        end < ordered.len(),
+        ctx,
+    )
+}
+
+/// Seq of the `message.user` event in `events` that carries exactly
+/// `prompt` (trimmed) after `baseline`, if any. This is how a send
+/// without a session_id proves which thread the prompt landed in: the
+/// prompt itself, recorded after that thread's pre-send baseline.
+/// Exact match only — a similar prompt in another thread must never
+/// claim the turn.
+pub fn find_prompt_event(events: &[Value], baseline: i64, prompt: &str) -> Option<i64> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return None;
+    }
+    events
+        .iter()
+        .filter(|ev| ev.get("event_name").and_then(|v| v.as_str()) == Some("message.user"))
+        .filter(|ev| event_seq(ev) > baseline)
+        .find(|ev| event_text(ev).trim() == prompt)
+        .map(event_seq)
 }
 
 pub fn download_dir_for(

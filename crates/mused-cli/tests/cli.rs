@@ -15,6 +15,7 @@ fn mused_cmd(tmp: &TempDir) -> Command {
     cmd.env("MUSED_DOWNLOAD_DIR", tmp.path().join("downloads"));
     cmd.env_remove("MUSED_AUTH_FILE");
     cmd.env_remove("MUSED_COOKIES_FILE");
+    cmd.env_remove("MUSED_ACCOUNT");
     cmd
 }
 
@@ -599,4 +600,137 @@ fn cli_permissions_approve_rejects_broader_scope_before_gateway() {
         assert!(stderr.contains("not downgraded"), "{args:?}: {stderr}");
         assert_no_ansi(&stderr);
     }
+}
+
+#[test]
+fn cli_accounts_lists_active_and_auth_presence_without_cookie_contents() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config");
+    let beta_dir = cfg.join("accounts").join("beta");
+    fs::create_dir_all(&beta_dir).unwrap();
+    fs::write(beta_dir.join("auth.json"), "DUMMY-SECRET-COOKIE").unwrap();
+    fs::create_dir_all(cfg.join("accounts").join("alpha")).unwrap();
+
+    // Default active: beta shows logged in, default is the active row.
+    let out = mused_cmd(&tmp).arg("accounts").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_no_ansi(&text);
+    assert!(text.contains("beta"), "{text}");
+    assert!(text.contains("logged in"), "{text}");
+    assert!(text.contains("alpha"), "{text}");
+    assert!(text.contains("no auth"), "{text}");
+    assert!(!text.contains("DUMMY-SECRET-COOKIE"), "{text}");
+
+    // --account after the subcommand (global flag) marks beta active.
+    let out = mused_cmd(&tmp)
+        .args(["accounts", "--account", "beta", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["active_account"], json!("beta"));
+    let accounts = val["accounts"].as_array().unwrap();
+    let beta = accounts.iter().find(|a| a["name"] == "beta").unwrap();
+    assert_eq!(beta["active"], json!(true));
+    assert_eq!(beta["auth_present"], json!(true));
+    let alpha = accounts.iter().find(|a| a["name"] == "alpha").unwrap();
+    assert_eq!(alpha["active"], json!(false));
+    assert_eq!(alpha["auth_present"], json!(false));
+
+    // MUSED_ACCOUNT env selects the same way.
+    let out = mused_cmd(&tmp)
+        .env("MUSED_ACCOUNT", "alpha")
+        .args(["--json", "accounts"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["active_account"], json!("alpha"));
+}
+
+#[test]
+fn cli_invalid_account_name_is_a_clean_error_not_a_fallback() {
+    let tmp = TempDir::new().unwrap();
+    for args in [
+        vec!["--account", "../escape", "accounts"],
+        vec!["accounts", "--account", "a/b"],
+        vec!["--account", ".hidden", "doctor"],
+        vec!["--account", "", "accounts"],
+    ] {
+        let out = mused_cmd(&tmp).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("invalid account name"),
+            "{args:?}: {stderr}"
+        );
+        assert_no_ansi(&stderr);
+    }
+    // Invalid env value is rejected the same way.
+    let out = mused_cmd(&tmp)
+        .env("MUSED_ACCOUNT", "..")
+        .arg("accounts")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("invalid account name"));
+    // Nothing was created outside (or inside) the config dir.
+    assert!(!tmp.path().join("escape").exists());
+}
+
+#[test]
+fn cli_login_and_logout_are_scoped_to_the_selected_account() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config");
+    let jar = tmp.path().join("jar.txt");
+    fs::write(&jar, "hatch_sess=dummy-beta-cookie\n").unwrap();
+
+    // Manual login with a dummy cookie, no live verification.
+    let out = mused_cmd(&tmp)
+        .args([
+            "--account",
+            "beta",
+            "login",
+            "--from-file",
+            jar.to_str().unwrap(),
+            "--no-verify",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["account"], json!("beta"));
+    let beta_auth = cfg.join("accounts").join("beta").join("auth.json");
+    assert!(beta_auth.exists(), "beta auth.json must exist");
+    assert!(
+        !cfg.join("accounts")
+            .join("default")
+            .join("auth.json")
+            .exists(),
+        "default account must stay logged out"
+    );
+    let payload: Value = serde_json::from_str(&fs::read_to_string(&beta_auth).unwrap()).unwrap();
+    assert_eq!(payload["account"], json!("beta"));
+
+    // Default-account logout must not touch beta's session.
+    let out = mused_cmd(&tmp).arg("logout").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(beta_auth.exists());
+
+    // Beta logout removes only beta's session.
+    let out = mused_cmd(&tmp)
+        .args(["--account", "beta", "logout"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!beta_auth.exists());
 }

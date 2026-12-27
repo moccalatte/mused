@@ -1,0 +1,57 @@
+# Testing evidence
+
+What has actually been exercised live, and what has not. Automated
+tests: `cargo test --workspace` (356 tests), plus `cargo fmt --check`
+and `cargo clippy --workspace --all-targets -- -D warnings`, all green
+on Linux.
+
+Live checks below were run on 2026-12-27 against a real Muse account
+on a Linux home server. They prove the paths worked that day; the Muse
+protocol is unversioned and can change without notice.
+
+## Proven live
+
+| Area | Evidence |
+| --- | --- |
+| Login / doctor | Saved cookies reused across days; `doctor` authenticated, smart-approve on. |
+| MCP delegate (11 tools) | Send, wait, follow-up in the same thread, file download byte-exact. |
+| MCP full (27 tools) | Tool list exact; read-only sweep (status, threads, files, memory search, tasks, approvals, projects, usage, feed) all OK. |
+| Supervisor delegation | A non-Muse model (via a local gateway) drove mused MCP, received the result, sent a correction in the same thread, got the corrected answer. |
+| ACP direct prompt | Session opens in `smart` mode; slash commands listed (18) and run. |
+| T3 Code UI | mused registered as a local ACP provider; prompt typed and submitted in the web UI, reply shown; thread history survived a server restart. |
+| Troupe UI | mused added as a custom ACP agent through Settings; prompt submitted in the UI, reply shown; chat survived a server restart. |
+| Cancel mid-turn | Long streaming reply cancelled from the UI; output stopped, next prompt answered normally. |
+| Red tier | Permanent-delete request prompted for permission in both `smart` and `full_auto`; denying left the file intact. A dummy `.env` read was refused. |
+| Approval watcher | A real Sentinel egress approval (HTTP POST, yellow) for the delegated session was auto-approved once and the request completed; the decision was written to `approvals.log`. |
+| Approvals poll / manual decide | A pending approval (smart-approve off) appeared in `muse_approvals`, was allowed once via `muse_approve`, and the task completed. |
+| Image generation | Generated image downloaded and verified (WebP, 1600×1600). |
+| Research / browser | Web research and a small browser task completed in one delegated prompt. |
+| Files | Upload then download round-trip, identical MD5. |
+| Memory | Read-only memory search via MCP and CLI. |
+| Scheduled tasks | A task created by prompt appeared in `muse_tasks`, was deleted via `muse_task_delete`, list returned to baseline. There is no direct create tool; creation goes through a prompt. |
+| Threads | List, create, history via MCP and CLI. |
+| Desktop tools | Off by default (not listed). With `MUSED_DESKTOP_TOOLS=1`, 19 tools listed and a desktop screenshot was captured and verified as a valid JPEG. |
+| Multi-account | Dummy second account: isolated `auth.json`, `accounts` listing, invalid names rejected, default logout left the other account untouched, main account still authenticated. |
+| Session-less send | `muse_send` without `session_id` resolves the destination thread and returns its real `session_id` with the completed reply. |
+
+## Proven impossible / blocked (with evidence)
+
+- **Video generation** on the test account: the service replied
+  "Video generation isn't available in your country or region." This
+  is an account/region restriction, not something mused can bypass.
+- **Windows/macOS builds of this fork**: cross-checking from Linux
+  stops at the C toolchain (`ring` needs `x86_64-w64-mingw32-gcc` for
+  Windows and a macOS SDK/clang for Darwin targets), neither available
+  on the test machine. The codebase is cross-platform upstream, but
+  this fork's binaries are only proven on Linux.
+
+## Not yet proven
+
+- Two real accounts live at the same time (multi-account isolation is
+  proven with a dummy account; a second real login was not available).
+- Steering with a correction message mid-turn (cancel is proven).
+- `delegate_task` inside T3 targeting mused (supervisor delegation is
+  proven via MCP instead).
+- Session-less send on accounts with more than 100 active threads: by
+  design it fails closed (`still_running`, no guessed session) rather
+  than risk resolving the wrong thread; name the session instead.

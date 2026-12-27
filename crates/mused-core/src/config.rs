@@ -17,6 +17,90 @@ use crate::error::MusedError;
 /// Default account folder name under `<config_dir>/accounts/`.
 pub const DEFAULT_ACCOUNT: &str = "default";
 
+/// Environment variable selecting the active account (`--account` sets it).
+pub const ACCOUNT_ENV: &str = "MUSED_ACCOUNT";
+
+/// Maximum account name length (characters; the allowlist is ASCII-only).
+pub const MAX_ACCOUNT_NAME_LEN: usize = 64;
+
+/// Validate an account name strictly (allowlist, no path traversal).
+///
+/// Rules: 1..=64 chars from `[A-Za-z0-9._-]`, must start with an ASCII
+/// alphanumeric (so no leading dot/dash/underscore), must not contain `..`,
+/// must not end with a dot, and must not be a Windows reserved device name
+/// (`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`, with or
+/// without an extension). A case variant of `default` (`Default`,
+/// `DEFAULT`) is also rejected: on a case-insensitive filesystem
+/// (macOS/Windows defaults) it aliases the default account's folder
+/// while every default-only gate compares the name exactly, so it
+/// would read/overwrite default credentials without the legacy/vm_id
+/// rules ever applying (verifier-final B5). Other mixed-case names
+/// stay valid; [`try_resolve_paths`] additionally rejects a name that
+/// case-insensitively collides with an account folder already on
+/// disk. Anything else — slashes, backslashes, whitespace, NUL,
+/// non-ASCII — is rejected with an honest error naming the rule.
+pub fn validate_account_name(name: &str) -> Result<String, MusedError> {
+    let invalid = |why: &str| {
+        Err(MusedError::Validation(format!(
+            "invalid account name {name:?}: {why} (allowed: 1-{MAX_ACCOUNT_NAME_LEN} chars of \
+             [A-Za-z0-9._-], starting with a letter or digit, no \"..\")"
+        )))
+    };
+    if name.is_empty() {
+        return invalid("name is empty");
+    }
+    if name.len() > MAX_ACCOUNT_NAME_LEN {
+        return invalid("name is too long");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return invalid("only letters, digits, '.', '_' and '-' are allowed");
+    }
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return invalid("name must start with a letter or digit");
+    }
+    if name.contains("..") {
+        return invalid("name must not contain \"..\"");
+    }
+    if name.ends_with('.') {
+        return invalid("name must not end with a dot");
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        return invalid("name is a reserved device name");
+    }
+    if name != DEFAULT_ACCOUNT && name.eq_ignore_ascii_case(DEFAULT_ACCOUNT) {
+        return invalid(
+            "name is a case variant of \"default\" and would alias its folder \
+             on a case-insensitive filesystem; use \"default\" itself",
+        );
+    }
+    Ok(name.to_string())
+}
+
+/// Resolve the active account name from `MUSED_ACCOUNT` (default: `default`).
+///
+/// An unset or blank value means the default account, preserving the
+/// pre-multi-account layout. A non-blank invalid value is an error, never
+/// a silent fallback to another account.
+pub fn account_name_from_env(env: Option<&EnvMap>) -> Result<String, MusedError> {
+    match get_env(env, ACCOUNT_ENV) {
+        Some(raw) => validate_account_name(&raw),
+        None => Ok(DEFAULT_ACCOUNT.to_string()),
+    }
+}
+
 /// Injectable environment variable map for deterministic, thread-safe path resolution.
 pub type EnvMap = BTreeMap<String, String>;
 
@@ -29,8 +113,14 @@ pub struct MusedPaths {
     pub cache_dir: PathBuf,
     pub download_dir: PathBuf,
     pub config_file: PathBuf,
+    /// Active account name (`MUSED_ACCOUNT` / `--account`, default `default`).
+    pub account: String,
     pub accounts_dir: PathBuf,
+    /// `<config_dir>/accounts/<account>/` — all per-account state lives here.
     pub account_dir: PathBuf,
+    /// Directory receiving `approvals.log`: the account dir, except the
+    /// default account keeps the legacy `<config_dir>/approvals.log`.
+    pub approvals_log_dir: PathBuf,
     pub auth_file: PathBuf,
     pub cookies_file: PathBuf,
     pub legacy_cookies_file: PathBuf,
@@ -70,7 +160,31 @@ pub(crate) fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
 }
 
 /// Resolve all `mused` paths using `MUSED_*` -> `XDG_*` -> home defaults.
+///
+/// Per-account state (`auth.json`, `sessions.json`, `workspaces.json`,
+/// `projects.json`, and `approvals.log` for non-default accounts) lives
+/// under `<config_dir>/accounts/<account>/`, where `<account>` comes from
+/// `MUSED_ACCOUNT` (default `default`, the pre-multi-account layout).
+/// Shared, account-independent state stays at the config root:
+/// `config.json` (node identity), `AGENTS.md`/`append.md`, `skills/`, and
+/// the default account's legacy `approvals.log` / `cookies.txt`.
+///
+/// # Panics
+/// Panics if `MUSED_ACCOUNT` is set to an invalid account name. That is
+/// fail-closed on purpose: silently using another account's credentials
+/// would be worse. The CLI validates `--account`/`MUSED_ACCOUNT` up front
+/// and reports a clean error; embedders should use [`try_resolve_paths`]
+/// or [`validate_account_name`] when the name is untrusted.
 pub fn resolve_paths(env: Option<&EnvMap>) -> MusedPaths {
+    match try_resolve_paths(env) {
+        Ok(paths) => paths,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+/// Fallible [`resolve_paths`]: an invalid `MUSED_ACCOUNT` is an error.
+pub fn try_resolve_paths(env: Option<&EnvMap>) -> Result<MusedPaths, MusedError> {
+    let account = account_name_from_env(env)?;
     let home = home_from_env(env);
 
     let config_dir = if let Some(v) = get_env(env, "MUSED_CONFIG_DIR") {
@@ -108,7 +222,43 @@ pub fn resolve_paths(env: Option<&EnvMap>) -> MusedPaths {
     };
 
     let accounts_dir = config_dir.join("accounts");
-    let account_dir = accounts_dir.join(DEFAULT_ACCOUNT);
+    // Case-insensitive folder collision (verifier-final B5): on
+    // macOS/Windows `accounts/ALICE` and `accounts/alice` are the
+    // same folder, so a name differing only in case from an account
+    // already on disk would silently share that account's
+    // credentials. Reject it; the exact existing name stays valid,
+    // and a fresh mixed-case name with no collision stays valid.
+    // `default` is exempt: its case variants are rejected by
+    // validation, and a pre-existing `Default` folder on a
+    // case-insensitive filesystem *is* the default folder.
+    if account != DEFAULT_ACCOUNT {
+        if let Ok(entries) = fs::read_dir(&accounts_dir) {
+            for entry in entries.flatten() {
+                let existing = entry.file_name();
+                let Some(existing) = existing.to_str() else {
+                    continue;
+                };
+                if existing != account && existing.eq_ignore_ascii_case(&account) {
+                    return Err(MusedError::Validation(format!(
+                        "invalid account name {account:?}: an account folder \
+                         {existing:?} already exists and differs only in case; \
+                         on a case-insensitive filesystem they would share one \
+                         folder and its credentials — use the existing spelling \
+                         {existing:?}, or rename one folder if both exist"
+                    )));
+                }
+            }
+        }
+    }
+    let account_dir = accounts_dir.join(&account);
+    // The default account keeps its historical log location so existing
+    // history is not orphaned; every other account logs inside its own
+    // folder and never touches the shared/default log.
+    let approvals_log_dir = if account == DEFAULT_ACCOUNT {
+        config_dir.clone()
+    } else {
+        account_dir.clone()
+    };
 
     let auth_file = if let Some(v) =
         get_env(env, "MUSED_AUTH_FILE").or_else(|| get_env(env, "MUSED_COOKIES_FILE"))
@@ -120,7 +270,7 @@ pub fn resolve_paths(env: Option<&EnvMap>) -> MusedPaths {
 
     let legacy_cookies_file = config_dir.join("cookies.txt");
 
-    MusedPaths {
+    Ok(MusedPaths {
         config_file: config_dir.join("config.json"),
         sessions_file: account_dir.join("sessions.json"),
         workspaces_file: account_dir.join("workspaces.json"),
@@ -128,21 +278,88 @@ pub fn resolve_paths(env: Option<&EnvMap>) -> MusedPaths {
         cookies_file: auth_file.clone(),
         auth_file,
         legacy_cookies_file,
+        account,
         accounts_dir,
         account_dir,
+        approvals_log_dir,
         config_dir,
         data_dir,
         state_dir,
         cache_dir,
         download_dir,
-    }
+    })
 }
 
-/// Return the active auth/cookies path (defaulting to `accounts/default/auth.json`).
+/// One account folder under `<config_dir>/accounts/`, for `mused accounts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInfo {
+    pub name: String,
+    /// `true` for the account selected by `--account` / `MUSED_ACCOUNT`.
+    pub active: bool,
+    /// Whether an `auth.json` exists for this account. Existence only —
+    /// the file is never read, so no cookie material can leak here.
+    pub auth_present: bool,
+    pub account_dir: PathBuf,
+}
+
+/// List accounts: every valid-named directory under `accounts/`, plus the
+/// active account and `default` even if their folders do not exist yet
+/// (so a fresh install still reports where login would go). Entries with
+/// invalid names, plain files, and symlinks are skipped. Sorted by name.
+pub fn list_accounts(paths: &MusedPaths) -> Vec<AccountInfo> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&paths.accounts_dir) {
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue; // skips files and symlinks (is_dir follows neither)
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_account_name(&name).is_ok() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    for required in [paths.account.as_str(), DEFAULT_ACCOUNT] {
+        if !names.iter().any(|n| n == required) {
+            names.push(required.to_string());
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let account_dir = paths.accounts_dir.join(&name);
+            let active = name == paths.account;
+            // For the active account, an explicit MUSED_AUTH_FILE override
+            // is the real credential location; report that file's presence.
+            let auth_present = if active {
+                paths.auth_file.is_file()
+            } else {
+                account_dir.join("auth.json").is_file()
+            };
+            AccountInfo {
+                name,
+                active,
+                auth_present,
+                account_dir,
+            }
+        })
+        .collect()
+}
+
+/// Return the active account's auth/cookies path (`accounts/<account>/auth.json`).
 ///
-/// If no explicit `MUSED_AUTH_FILE` / `MUSED_COOKIES_FILE` override is set and
-/// `accounts/default/auth.json` does not exist yet, falls back read-only to a
-/// legacy `<config_dir>/cookies.txt` if present.
+/// Default account only: if no explicit `MUSED_AUTH_FILE` /
+/// `MUSED_COOKIES_FILE` override is set and `accounts/default/auth.json`
+/// does not exist yet, falls back read-only to a legacy
+/// `<config_dir>/cookies.txt` if present. Non-default accounts never see
+/// the legacy file — it belongs to whoever logged in before accounts
+/// existed, i.e. `default`.
 pub fn resolve_auth_path(env: Option<&EnvMap>) -> PathBuf {
     let resolved = resolve_paths(env);
     resolve_cookies_path(Some(&resolved), env)
@@ -161,6 +378,7 @@ pub fn resolve_cookies_path(paths: Option<&MusedPaths>, env: Option<&EnvMap>) ->
     let explicit =
         get_env(env, "MUSED_AUTH_FILE").is_some() || get_env(env, "MUSED_COOKIES_FILE").is_some();
     if !explicit
+        && resolved.account == DEFAULT_ACCOUNT
         && resolved.auth_file == resolved.account_dir.join("auth.json")
         && !resolved.auth_file.exists()
         && resolved.legacy_cookies_file.exists()
@@ -327,6 +545,32 @@ pub fn load_config_at(
         cfg.insert("vm_id".to_string(), Value::String(vm_id));
     }
     Ok(cfg)
+}
+
+/// The `vm_id` the active account may target, if any is pinned.
+///
+/// `config.json` is shared across accounts, so a `vm_id` stored there
+/// predates multi-account and belongs to the `default` account only;
+/// handing it to another account would aim that account's cookies at the
+/// wrong VM. An explicit `MUSED_VM_ID` env override is the operator's
+/// choice for this process and always wins. When this returns `None`,
+/// callers discover the VM from the account's own session instead.
+pub fn config_vm_id(
+    cfg: &Map<String, Value>,
+    paths: &MusedPaths,
+    env: Option<&EnvMap>,
+) -> Option<String> {
+    if let Some(vm_id) = get_env(env, "MUSED_VM_ID") {
+        return Some(vm_id);
+    }
+    if paths.account != DEFAULT_ACCOUNT {
+        return None;
+    }
+    cfg.get("vm_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Persist `config.json` atomically under the config file lock with `0600` mode.

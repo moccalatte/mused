@@ -1,4 +1,4 @@
-//! Cross-platform directory-to-Muse-thread binding registry (`accounts/default/projects.json`).
+//! Cross-platform directory-to-Muse-thread binding registry (`accounts/<account>/projects.json`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

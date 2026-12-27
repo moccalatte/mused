@@ -170,6 +170,140 @@ pub const SESSION_ID_KEYS: &[&str] = &[
 /// included).
 pub const ROOT_AGENT_ID_KEYS: &[&str] = &["rootagentid", "rootagentids"];
 
+/// Whether a normalized key claims session/thread/chat/conversation
+/// attribution. Suffix match, not just [`SESSION_ID_KEYS`]: a prefixed
+/// claim (`parent_session_id`, `owner_session_id`, `conversation_id`,
+/// `originThreadId`) names a session exactly like the bare key, and a
+/// foreign id under such a key beside our own `session_ids` must veto
+/// all-match attribution instead of staying invisible (verifier-final
+/// B2). `root_agent_id` does not match: root ids are a different
+/// namespace, mapped through the session list by design.
+pub fn is_session_id_key(normalized: &str) -> bool {
+    SESSION_ID_KEYS.contains(&normalized)
+        || [
+            "sessionid",
+            "sessionids",
+            "threadid",
+            "threadids",
+            "chatid",
+            "chatids",
+            "conversationid",
+            "conversationids",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
+/// Whether a normalized key claims root-agent attribution (suffix
+/// match, like [`is_session_id_key`]: `parent_root_agent_id` counts).
+pub fn is_root_agent_id_key(normalized: &str) -> bool {
+    ROOT_AGENT_ID_KEYS.contains(&normalized)
+        || normalized.ends_with("rootagentid")
+        || normalized.ends_with("rootagentids")
+}
+
+/// Whether a normalized key holds a session/thread/chat/conversation
+/// *object* whose `id` child claims attribution (`thread: {"id": …}`,
+/// `session: {"id": …}`, `chat: {"id": …}` — verifier-final B2). The
+/// bare scalar under such a key (`chat: "general"`) is not a claim: it
+/// is as often a name as an id.
+pub fn is_session_container_key(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "session"
+            | "sessions"
+            | "thread"
+            | "threads"
+            | "chat"
+            | "chats"
+            | "conversation"
+            | "conversations"
+    )
+}
+
+/// Whether a normalized key holds a root-agent object whose `id`
+/// child claims root attribution (`root_agent: {"id": …}`).
+pub fn is_root_container_key(normalized: &str) -> bool {
+    matches!(normalized, "rootagent" | "rootagents")
+}
+
+/// Marker field set on an approval item built by
+/// [`merge_approval_copies`] from two divergent pending copies of the
+/// same approval id, so display surfaces can warn instead of showing
+/// only the benign copy.
+pub const DIVERGENT_DUPLICATE_KEY: &str = "divergent_duplicate_copies";
+
+/// Union of two pending copies of the same approval id whose contents
+/// diverge. The gateway's list keys can disagree (empty vs pending,
+/// decided vs pending — live 2026-12-27), so two *pending* copies with
+/// different contents are ambiguous: deciding by the benign copy would
+/// `allow_once` whatever the real approval is (verifier-final B1).
+/// The merged item carries every field of both copies — a field
+/// present in both with different values becomes an array of both —
+/// so the shared scalar collectors see the union: every session id
+/// from every copy must be ours and the worst tier of any copy wins.
+/// Identical copies merge to themselves, unmarked.
+pub fn merge_approval_copies(
+    first: &serde_json::Value,
+    second: &serde_json::Value,
+) -> serde_json::Value {
+    if first == second {
+        return first.clone();
+    }
+    let (Some(first_obj), Some(second_obj)) = (first.as_object(), second.as_object()) else {
+        // Non-object copies cannot be unioned field-wise; wrap both so
+        // collectors still see every scalar of each.
+        return serde_json::json!({
+            DIVERGENT_DUPLICATE_KEY: true,
+            "copies": [first.clone(), second.clone()],
+        });
+    };
+    fn union_values(existing: serde_json::Value, incoming: serde_json::Value) -> serde_json::Value {
+        if existing == incoming {
+            return existing;
+        }
+        match (existing, incoming) {
+            (serde_json::Value::Array(mut items), serde_json::Value::Array(more)) => {
+                for item in more {
+                    if !items.contains(&item) {
+                        items.push(item);
+                    }
+                }
+                serde_json::Value::Array(items)
+            }
+            (serde_json::Value::Array(mut items), other) => {
+                if !items.contains(&other) {
+                    items.push(other);
+                }
+                serde_json::Value::Array(items)
+            }
+            (other, serde_json::Value::Array(mut items)) => {
+                if !items.contains(&other) {
+                    items.insert(0, other);
+                }
+                serde_json::Value::Array(items)
+            }
+            (a, b) => serde_json::Value::Array(vec![a, b]),
+        }
+    }
+    let mut merged = first_obj.clone();
+    for (key, value) in second_obj {
+        match merged.remove(key) {
+            Some(existing) => {
+                merged.insert(key.clone(), union_values(existing, value.clone()));
+            }
+            None => {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    merged.insert(
+        DIVERGENT_DUPLICATE_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    serde_json::Value::Object(merged)
+}
+
 /// Maximum length, in characters, of a redacted summary (see [`redact_summary`]).
 const SUMMARY_MAX_CHARS: usize = 200;
 
@@ -10405,7 +10539,14 @@ fn redact_patterns() -> &'static Vec<(Regex, &'static str)> {
             (r"(?i)\bcookie(\s*[:=]\s*)[^\r\n]*", "cookie$1[REDACTED]"),
             // key=value / key: value with a secret-looking key.
             (
-                r#"(?i)\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|session)[A-Za-z0-9_-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)"#,
+                r#"(?i)\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|credential|authorization|session|signature)[A-Za-z0-9_-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)"#,
+                "$1$2[REDACTED]",
+            ),
+            // Short secret keys (`auth=`, `pwd=`, `pass=`, `sig=`,
+            // `x-auth=`, `auth-code=`) only as a whole key component,
+            // so `author=`, `passenger=`, and `signal=` stay readable.
+            (
+                r#"(?i)\b((?:[A-Za-z0-9]+[-_])*(?:auth|pwd|pass|sig)(?:[-_][A-Za-z0-9]+)*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;]+)"#,
                 "$1$2[REDACTED]",
             ),
             // Well-known token formats.
@@ -10492,7 +10633,10 @@ fn log_auto_approval_inner(
         "ts": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         "tier": assessment.tier.as_str(),
         "action": info.action.as_str(),
-        "tool_name": info.tool_name,
+        // Redacted like every other field: a tool name is
+        // server-supplied text and can itself be a secret
+        // (verifier-final B6).
+        "tool_name": info.tool_name.as_deref().map(redact_summary),
         "summary": redact_summary(&summary_source),
         "reason": redact_summary(&assessment.reason),
     });
@@ -14682,6 +14826,146 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "approvals.log must be 0600");
         }
+    }
+
+    #[test]
+    fn identity_key_predicates_cover_prefixed_and_container_claims() {
+        // Verifier-final B2: prefixed identity keys claim attribution
+        // exactly like the bare key; root ids stay their own namespace.
+        for key in [
+            "sessionid",
+            "sessionids",
+            "parentsessionid",
+            "ownersessionid",
+            "threadid",
+            "originthreadids",
+            "chatid",
+            "conversationid",
+            "conversationids",
+        ] {
+            assert!(is_session_id_key(key), "{key} must claim a session");
+            assert!(!is_root_agent_id_key(key), "{key} is not a root claim");
+        }
+        for key in ["rootagentid", "rootagentids", "parentrootagentid"] {
+            assert!(is_root_agent_id_key(key), "{key} must claim a root");
+            assert!(!is_session_id_key(key), "{key} is not a session claim");
+        }
+        // Ordinary keys claim nothing.
+        for key in ["agentid", "id", "approvalid", "userid", "messageid"] {
+            assert!(!is_session_id_key(key), "{key} claims no session");
+            assert!(!is_root_agent_id_key(key), "{key} claims no root");
+        }
+        for key in ["session", "thread", "threads", "chat", "conversation"] {
+            assert!(is_session_container_key(key), "{key} is a container");
+        }
+        assert!(is_root_container_key("rootagent"));
+        assert!(!is_session_container_key("rootagent"));
+        assert!(!is_session_container_key("metadata"));
+    }
+
+    #[test]
+    fn merge_approval_copies_unions_divergent_pending_copies() {
+        // Verifier-final B1 probe shape: benign GET/ours copy beside a
+        // foreign POST copy of the same approval id. The union must
+        // carry both copies' fields so collectors see mixed sessions
+        // and the worst method/url.
+        let benign = serde_json::json!({
+            "approval_id": "a1", "status": "pending", "method": "GET",
+            "url": "https://example.com/",
+            "session_ids": ["s-mine"], "root_agent_ids": ["r1"]
+        });
+        let foreign = serde_json::json!({
+            "approval_id": "a1", "status": "pending", "method": "POST",
+            "url": "https://discord.com/api/channels/1/messages",
+            "session_ids": ["s-other"], "root_agent_ids": ["r-other"]
+        });
+        let merged = merge_approval_copies(&benign, &foreign);
+        assert_eq!(merged[DIVERGENT_DUPLICATE_KEY], serde_json::json!(true));
+        assert_eq!(merged["approval_id"], serde_json::json!("a1"));
+        assert_eq!(merged["status"], serde_json::json!("pending"));
+        assert_eq!(merged["method"], serde_json::json!(["GET", "POST"]));
+        assert_eq!(
+            merged["session_ids"],
+            serde_json::json!(["s-mine", "s-other"])
+        );
+        assert_eq!(
+            merged["root_agent_ids"],
+            serde_json::json!(["r1", "r-other"])
+        );
+        // Identical copies merge to themselves, unmarked.
+        assert_eq!(merge_approval_copies(&benign, &benign), benign);
+        // A field only in one copy survives; nested objects differing
+        // between copies become an array of both.
+        let a = serde_json::json!({ "approval_id": "a2", "details": { "method": "GET" } });
+        let b = serde_json::json!({
+            "approval_id": "a2", "details": { "method": "POST" }, "domain": "x.example"
+        });
+        let merged = merge_approval_copies(&a, &b);
+        assert_eq!(
+            merged["details"],
+            serde_json::json!([{ "method": "GET" }, { "method": "POST" }])
+        );
+        assert_eq!(merged["domain"], serde_json::json!("x.example"));
+    }
+
+    #[test]
+    fn redact_summary_masks_auth_pwd_and_signature_keys() {
+        // Verifier-final B6 probes: signed/token URLs recorded by the
+        // deny-log must not keep their secrets.
+        for (input, secret) in [
+            (
+                "egress POST https://example.com/?auth=abc123def456",
+                "abc123def456",
+            ),
+            ("https://example.com/?pwd=hunter2secret", "hunter2secret"),
+            (
+                "https://example.com/?signature=0123456789abcdef0123456789abcdef01234567",
+                "0123456789abcdef0123456789abcdef01234567",
+            ),
+            (
+                "https://example.com/?sig=abc123def456&next=/home",
+                "abc123def456",
+            ),
+            ("x-auth: abc123def456", "abc123def456"),
+            ("pass=hunter2secret", "hunter2secret"),
+        ] {
+            let redacted = redact_summary(input);
+            assert!(
+                !redacted.contains(secret),
+                "{input:?} leaked {secret:?} in {redacted:?}"
+            );
+            assert!(redacted.contains("[REDACTED]"), "{redacted:?}");
+        }
+        // Look-alike ordinary keys stay readable.
+        assert_eq!(redact_summary("author=alice"), "author=alice");
+        assert_eq!(redact_summary("passenger=bob"), "passenger=bob");
+        assert_eq!(redact_summary("signal=strong"), "signal=strong");
+    }
+
+    #[test]
+    fn log_auto_approval_redacts_tool_name() {
+        // Verifier-final B6: tool_name was written raw while summary
+        // and reason were redacted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let info = ApprovalInfo::new(
+            ApprovalAction::Egress,
+            "manual: egress POST https://example.com/?auth=abc123def456",
+        )
+        .with_tool_name("sk-liveSECRETSECRETSECRET");
+        let assessment = Assessment::new(Tier::Red, "manual deny");
+        log_auto_approval(dir.path(), &info, &assessment);
+        let content = std::fs::read_to_string(dir.path().join("approvals.log")).expect("read log");
+        assert!(
+            !content.contains("sk-liveSECRETSECRETSECRET"),
+            "tool_name secret leaked: {content}"
+        );
+        assert!(
+            !content.contains("abc123def456"),
+            "auth secret leaked: {content}"
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(content.lines().next().expect("one line")).expect("JSON");
+        assert_eq!(record["tool_name"], "[REDACTED]");
     }
 
     #[test]

@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mused_core::approval::{
-    classify, is_secret_path, log_auto_approval, normalize_approval_key, redact_summary,
-    smart_approve_enabled, ApprovalAction, ApprovalInfo, Assessment, Tier, COMMAND_KEYS,
-    DESCRIPTION_KEYS, DOMAIN_KEYS, METHOD_KEYS, PATH_KEYS, ROOT_AGENT_ID_KEYS, SESSION_ID_KEYS,
-    TOOL_KEYS, URL_KEYS,
+    classify, is_root_agent_id_key, is_root_container_key, is_secret_path,
+    is_session_container_key, is_session_id_key, log_auto_approval, merge_approval_copies,
+    normalize_approval_key, redact_summary, smart_approve_enabled, ApprovalAction, ApprovalInfo,
+    Assessment, Tier, COMMAND_KEYS, DESCRIPTION_KEYS, DIVERGENT_DUPLICATE_KEY, DOMAIN_KEYS,
+    METHOD_KEYS, PATH_KEYS, TOOL_KEYS, URL_KEYS,
 };
 use mused_core::{redact_sensitive, MuseClient, MusedError, SendOptions};
 use serde_json::{json, Value};
@@ -857,7 +858,8 @@ impl McpToolRegistry {
             Ok(payload) => {
                 let items = extract_approval_items(&payload);
                 let approvals: Vec<Value> = items.iter().map(annotate_approval).collect();
-                let pending_count = items.iter().filter(|item| is_pending(item)).count();
+                // Same extraction+filter as the watcher poll/sweep.
+                let pending_count = pending_approval_items(&payload).len();
                 let mut out = json!({
                     "ok": true,
                     "include_history": include_history,
@@ -1000,7 +1002,7 @@ impl McpToolRegistry {
                 };
                 let mut logged_info = info;
                 logged_info.description = format!("manual: {}", logged_info.description);
-                log_auto_approval(&self.client.paths.config_dir, &logged_info, &manual);
+                log_auto_approval(&self.client.paths.approvals_log_dir, &logged_info, &manual);
                 json!({
                     "ok": true,
                     "approval_id": approval_id,
@@ -1198,20 +1200,62 @@ const APPROVAL_LIST_KEYS: &[&str] = &[
     "data",
 ];
 
-/// Extract approval items from a gateway payload (array root, or an object
-/// wrapping the list under a known key). Mirrors the ACP watcher's shapes.
+/// Extract approval items from a gateway payload (array root, or an
+/// object wrapping lists under known keys). **All** list keys are
+/// merged, deduplicated by approval id with the pending copy winning
+/// over a decided one: first-key-wins let an empty `approvals: []`
+/// (or a `history` list holding the decided copy) mask the live item
+/// under `pending`, so a poll could report `pending_count=0` for an
+/// approval another reader of the same endpoint could see (live
+/// 2026-12-27). Two *pending* copies of one id with divergent
+/// contents are unioned ([`merge_approval_copies`]): classifying the
+/// benign copy would `allow_once` whatever the real approval is
+/// (verifier-final B1). `muse_approvals`, the watcher poll, and the
+/// final sweep all read through here plus [`pending_approval_items`],
+/// so list and sweep can never disagree about what is pending in the
+/// same payload.
 fn extract_approval_items(payload: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut push = |item: &Value| {
+        if !item.is_object() {
+            return;
+        }
+        let aid = approval_id_of(item);
+        if !aid.is_empty() {
+            if let Some(existing) = out.iter_mut().find(|e| approval_id_of(e) == aid) {
+                if is_pending(item) && is_pending(existing) {
+                    *existing = merge_approval_copies(existing, item);
+                } else if is_pending(item) && !is_pending(existing) {
+                    *existing = item.clone();
+                }
+                return;
+            }
+        }
+        out.push(item.clone());
+    };
     if let Some(arr) = payload.as_array() {
-        return arr.iter().filter(|i| i.is_object()).cloned().collect();
-    }
-    if let Some(obj) = payload.as_object() {
+        for item in arr {
+            push(item);
+        }
+    } else if let Some(obj) = payload.as_object() {
         for key in APPROVAL_LIST_KEYS {
             if let Some(arr) = obj.get(*key).and_then(|v| v.as_array()) {
-                return arr.iter().filter(|i| i.is_object()).cloned().collect();
+                for item in arr {
+                    push(item);
+                }
             }
         }
     }
-    Vec::new()
+    out
+}
+
+/// The pending subset of a gateway payload — the single filter shared
+/// by `muse_approvals`, the watcher poll, and the final sweep.
+fn pending_approval_items(payload: &Value) -> Vec<Value> {
+    extract_approval_items(payload)
+        .into_iter()
+        .filter(is_pending)
+        .collect()
 }
 
 fn approval_id_of(item: &Value) -> String {
@@ -1248,17 +1292,16 @@ type ApprovalScalar = (String, String, usize);
 
 // Key normalization and the session/root-agent/classification key
 // lists are shared with the ACP gate via `mused_core::approval`
-// (`normalize_approval_key`, `SESSION_ID_KEYS`, `ROOT_AGENT_ID_KEYS`,
+// (`normalize_approval_key`, `is_session_id_key`, `is_root_agent_id_key`,
 // `METHOD_KEYS`, `URL_KEYS`, `DOMAIN_KEYS`, `TOOL_KEYS`,
 // `COMMAND_KEYS`, `DESCRIPTION_KEYS`, `PATH_KEYS`): the same Sentinel
 // payload reaches both watchers, so a key one watcher recognizes must
-// never be invisible to the other (verifier7 Critical 1). One
-// MCP-specific consequence: this watcher knows only its session id,
-// never a root-agent id it could verify a claim against (the ACP gate
-// knows its root and vetoes a mismatch), so any root-agent claim in
-// the metadata is unverifiable here and vetoes auto-approve: the
-// approval is reported for a manual decision instead of being
-// attributed on session id alone.
+// never be invisible to the other (verifier7 Critical 1). Root-agent
+// ids live in a different namespace than session ids: a real Sentinel
+// approval always carries the root agent of its own thread beside
+// `session_ids` (live 2026-12-27), so a root claim is mapped through
+// the approval's exhaustive session list, never compared against the
+// session id itself (see `session_auto_approvable`).
 
 /// Recursively collect every `(normalized_key, value)` string scalar in
 /// an approval payload (keys normalized by [`normalize_approval_key`],
@@ -1293,9 +1336,36 @@ fn collect_approval_scalars(
                 }
                 return;
             }
+            // An object under an identity key (`session_ids: {"0": …}`,
+            // `session_id: {"value": …}`) is an unreadable claim: fail
+            // closed (truncated) instead of interpreting a shape we
+            // do not know (verifier-final B2). Children are still
+            // scanned for any readable claim they carry.
+            if key.is_some_and(|k| is_session_id_key(k) || is_root_agent_id_key(k)) {
+                *truncated = true;
+            }
             for (k, item) in map {
                 let normalized = normalize_approval_key(k);
-                collect_approval_scalars(item, Some(&normalized), depth + 1, out, truncated);
+                // A session/thread/chat (or root-agent) object claims
+                // attribution through its `id` child: `thread:
+                // {"id": …}` is a session claim even though bare `id`
+                // is not.
+                let effective = match key {
+                    Some(parent)
+                        if is_session_container_key(parent)
+                            && matches!(normalized.as_str(), "id" | "ids") =>
+                    {
+                        "sessionid".to_string()
+                    }
+                    Some(parent)
+                        if is_root_container_key(parent)
+                            && matches!(normalized.as_str(), "id" | "ids") =>
+                    {
+                        "rootagentid".to_string()
+                    }
+                    _ => normalized,
+                };
+                collect_approval_scalars(item, Some(&effective), depth + 1, out, truncated);
             }
         }
         Value::Array(items) => {
@@ -1326,9 +1396,7 @@ fn collect_approval_scalars(
             }
         }
         Value::Number(_) | Value::Bool(_) => {
-            if let Some(k) =
-                key.filter(|k| SESSION_ID_KEYS.contains(k) || ROOT_AGENT_ID_KEYS.contains(k))
-            {
+            if let Some(k) = key.filter(|k| is_session_id_key(k) || is_root_agent_id_key(k)) {
                 out.push((k.to_string(), value.to_string(), depth));
             }
         }
@@ -1383,7 +1451,7 @@ fn approval_values(
 fn session_ids_from(scalars: &[ApprovalScalar]) -> Vec<String> {
     let mut out: Vec<String> = scalars
         .iter()
-        .filter(|(key, _, _)| SESSION_ID_KEYS.contains(&key.as_str()))
+        .filter(|(key, _, _)| is_session_id_key(key))
         .map(|(_, value, _)| value.clone())
         .collect();
     out.sort();
@@ -1397,12 +1465,12 @@ fn approval_session_ids(item: &Value) -> Vec<String> {
 }
 
 /// Every root-agent id an approval claims, at any nesting level, sorted
-/// and deduplicated. Non-empty vetoes auto-approve (see
-/// [`ROOT_AGENT_ID_KEYS`]).
+/// and deduplicated. Display/audit only: attribution maps these
+/// through the session list (see [`session_auto_approvable`]).
 fn root_agent_ids_from(scalars: &[ApprovalScalar]) -> Vec<String> {
     let mut out: Vec<String> = scalars
         .iter()
-        .filter(|(key, _, _)| ROOT_AGENT_ID_KEYS.contains(&key.as_str()))
+        .filter(|(key, _, _)| is_root_agent_id_key(key))
         .map(|(_, value, _)| value.clone())
         .collect();
     out.sort();
@@ -2351,6 +2419,12 @@ fn approval_summary(item: &Value, preexisting: Option<bool>) -> Value {
     let (info, assessment) = approval_assessment_of(item);
     json!({
         "approval_id": approval_id_of(item),
+        // Two pending copies of this id diverged and were unioned;
+        // method/url/session_ids below already cover every copy.
+        "divergent_duplicate_copies": item
+            .get(DIVERGENT_DUPLICATE_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         "tier": assessment.tier.as_str(),
         "tier_reason": assessment.reason,
         "method": info.method,
@@ -2358,7 +2432,7 @@ fn approval_summary(item: &Value, preexisting: Option<bool>) -> Value {
         "description": redact_summary(&info.description),
         // Display only, capped; attribution checks every id.
         "session_ids": approval_session_ids(item).into_iter().take(32).collect::<Vec<_>>(),
-        // Display only, capped; any root-agent claim vetoes auto-approve.
+        // Display only, capped; mapped via the session list, not a veto.
         "root_agent_ids": approval_root_agent_ids(item).into_iter().take(32).collect::<Vec<_>>(),
         "preexisting": preexisting,
         "hint": "Decide with muse_approve (manual; scope once only for every tier, \
@@ -2470,8 +2544,7 @@ struct WatcherOutcome {
 /// Sentinel approvals; green/yellow (smart enabled) approvals provably
 /// attributable to this call's session (every session id in their
 /// metadata is ours) are allowed once and logged. Everything else —
-/// red/unknown, unscoped, mixed/foreign-session, root-agent-claiming
-/// (unverifiable here), baseline (pre-existing)
+/// red/unknown, unscoped, mixed/foreign-session, baseline (pre-existing)
 /// approvals, and anything seen while our own session is unknown — is
 /// left pending and reported in `pending_approvals`, never silently
 /// dropped. Endpoint errors are recorded, never propagated. The task is
@@ -2525,10 +2598,7 @@ impl ApprovalWatcher {
                 match poll {
                     Ok(Ok(payload)) => {
                         outcome.error = None;
-                        let pending: Vec<Value> = extract_approval_items(&payload)
-                            .into_iter()
-                            .filter(is_pending)
-                            .collect();
+                        let pending: Vec<Value> = pending_approval_items(&payload);
                         if baseline.is_none() {
                             // First successful poll = baseline. These may
                             // predate the turn or have raced in before
@@ -2666,10 +2736,7 @@ impl ApprovalWatcher {
                 // preexisting), not filtered out: one may be this
                 // turn's approval that raced in before the first poll.
                 let baseline_known = !self.exclude_preexisting || outcome.baseline_established;
-                for item in extract_approval_items(&payload)
-                    .into_iter()
-                    .filter(is_pending)
-                {
+                for item in pending_approval_items(&payload) {
                     match watcher_pending_action(
                         &item,
                         effective_session.as_deref(),
@@ -2733,17 +2800,27 @@ impl ApprovalWatcher {
 /// only when our session is known AND *every* session/thread/chat id in
 /// the approval's metadata — every key, every nesting level, arrays and
 /// JSON-encoded containers included, the same key repeated in a nested
-/// container included — is ours, and the metadata carries no
-/// root-agent claim. Any-match is not enough: another session's
-/// approval can carry our id at the top level and its own under
-/// `metadata.session_id`, and a foreign `root_agent_id` beside our
-/// session id is another root's approval wearing it as camouflage
-/// (the ACP gate vetoes a root id that disagrees with its known root;
-/// this watcher knows no root id to agree with, so any root-agent
-/// claim is unverifiable and vetoes). Mixed or foreign metadata,
-/// unscoped approvals, metadata too deeply nested to scan
-/// exhaustively, and anything seen while our session is unknown
+/// container included — is ours. Any-match is not enough: another
+/// session's approval can carry our id at the top level and its own
+/// under `metadata.session_id`. Mixed or foreign metadata, unscoped
+/// approvals (no session id at all), metadata too deeply nested to
+/// scan exhaustively, and anything seen while our session is unknown
 /// (`None`) are reported only, never auto-approved.
+///
+/// Root-agent ids are *not* a veto. They name the agent instance, not
+/// the session — a different namespace — and a real Sentinel approval
+/// always carries its own thread's root beside `session_ids` (live
+/// 2026-12-27: `session_ids=["af06fc75…"]` exactly ours,
+/// `root_agent_ids=["29dfccaa…"]`, yellow, preexisting=false; the old
+/// any-root-claim veto therefore blocked every real approval until it
+/// timed out). The mapping proof for a root id is the approval's own
+/// exhaustive session list: Sentinel enumerates every session the
+/// approval covers in `session_ids`, so when that list is non-empty
+/// and entirely ours, every root in the same record is acting for our
+/// session. A root claim with a foreign, mixed, or missing session
+/// list still fails closed above. This trusts Sentinel's session
+/// attribution completeness — the same trust a rootless approval
+/// already required; disclosing the root adds information, not risk.
 fn session_auto_approvable(item: &Value, session_id: Option<&str>) -> bool {
     let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -2752,11 +2829,6 @@ fn session_auto_approvable(item: &Value, session_id: Option<&str>) -> bool {
     if truncated {
         // Part of the metadata was too deeply nested to scan, so
         // all-match cannot be proven.
-        return false;
-    }
-    if !root_agent_ids_from(&scalars).is_empty() {
-        // A root-agent claim this watcher cannot verify against any
-        // known root id: report only, even when every session id is ours.
         return false;
     }
     let claimed = session_ids_from(&scalars);
@@ -2805,9 +2877,10 @@ fn watcher_pending_action(
 }
 
 /// Session id named by a send result (`session_id`/`thread_id`/`chat_id`,
-/// top-level or under a wrapped `result` object), if any. Null/empty
-/// values — what a send without a session_id currently echoes back — mean
-/// the session is still unknown and nothing may be auto-approved.
+/// top-level or under a wrapped `result` object), if any. A session-less
+/// send now resolves and names the real session; null/empty values mean
+/// resolution failed, the session is still unknown, and nothing may be
+/// auto-approved.
 fn result_session_id(result: &Value) -> Option<String> {
     fn pick(obj: &Value) -> Option<String> {
         ["session_id", "thread_id", "chat_id"]
@@ -2860,7 +2933,7 @@ async fn try_smart_approve(
     .await;
     match decide {
         Ok(Ok(_)) => {
-            log_auto_approval(&client.paths.config_dir, &info, &assessment);
+            log_auto_approval(&client.paths.approvals_log_dir, &info, &assessment);
             SmartApprove::Approved(json!({
                 "approval_id": aid,
                 "tier": assessment.tier.as_str(),
@@ -3076,11 +3149,12 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
         tool_def(
             "muse_send",
             "Send a prompt (and optional local files/images) to a Muse thread and wait for the reply. \
-             While waiting, green/yellow Sentinel approvals whose session metadata is entirely \
-             session_id are smart-approved; without session_id nothing is auto-approved until the \
-             result names the session. Every other pending approval (unscoped, mixed/foreign-session, \
-             red/unknown, and baseline approvals marked preexisting) is reported in pending_approvals, \
-             never auto-approved.",
+             Without session_id the prompt goes to the default thread and the result names the real \
+             session_id it landed in. While waiting, green/yellow Sentinel approvals whose session \
+             metadata is entirely session_id are smart-approved; without session_id nothing is \
+             auto-approved until the result names the session. Every other pending approval (unscoped, \
+             mixed/foreign-session, red/unknown, and baseline approvals marked preexisting) is \
+             reported in pending_approvals, never auto-approved.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3098,8 +3172,9 @@ fn build_tool_definitions() -> Vec<McpToolDefinition> {
         tool_def(
             "muse_wait_reply",
             "Continue waiting for an in-progress Muse turn using the thread ID and baseline cursor. \
-             Green/yellow Sentinel approvals whose session metadata is entirely session_id are \
-             smart-approved; without session_id nothing is auto-approved and pendings are only reported.",
+             Without session_id the earliest reply after baseline is resolved and its real session_id \
+             reported. Green/yellow Sentinel approvals whose session metadata is entirely session_id \
+             are smart-approved; without session_id nothing is auto-approved and pendings are only reported.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3754,46 +3829,75 @@ mod tests {
     }
 
     #[test]
-    fn foreign_root_agent_id_vetoes_auto_approve_report_only() {
-        // Verifier ronde 4 Important (MCP): attribution ignored
-        // `root_agent_id`, so a foreign root's approval carrying our
-        // session id passed all-match. The watcher knows no root id to
-        // verify the claim against, so any root-agent claim vetoes
-        // auto-approve: reported only, tier unchanged.
+    fn root_agent_id_maps_through_exhaustive_session_list() {
+        // Live 2026-12-27 regression: a real Sentinel approval always
+        // carries its own thread's root agent beside `session_ids`
+        // (different namespace, different id). The old any-root-claim
+        // veto blocked every real approval until it timed out after
+        // 600s. The root is mapped through the exhaustive session
+        // list: non-empty and entirely ours => the root acts for our
+        // session. Foreign/mixed/missing session lists still fail
+        // closed, root claim or not.
         let empty: HashSet<String> = HashSet::new();
-        let foreign_root = json!({
-            "approval_id": "a-foreign-root", "status": "pending",
-            "method": "GET", "url": "https://example.com/x",
-            "session_id": "s-mine",
-            "root_agent_id": "root-other"
+        // Exact live shape (ids shortened): session exactly ours,
+        // root a foreign-looking id that is this thread's own root,
+        // yellow POST, not preexisting.
+        let live = json!({
+            "approval_id": "0df7190c", "status": "pending",
+            "method": "POST", "url": "https://httpbin.org/post",
+            "session_ids": ["af06fc75"],
+            "root_agent_ids": ["29dfccaa"]
         });
-        // Tier is still green; attribution is what blocks auto-approve.
-        assert_eq!(approval_assessment_of(&foreign_root).1.tier, Tier::Green);
-        assert!(!session_auto_approvable(&foreign_root, Some("s-mine")));
+        assert_eq!(approval_assessment_of(&live).1.tier, Tier::Yellow);
+        assert!(session_auto_approvable(&live, Some("af06fc75")));
         assert_eq!(
-            watcher_pending_action(&foreign_root, Some("s-mine"), &empty, true, &empty, true),
-            WatcherPendingAction::Report {
-                preexisting: Some(false)
-            }
+            watcher_pending_action(&live, Some("af06fc75"), &empty, true, &empty, true),
+            WatcherPendingAction::TryAuto
         );
-        let summary = approval_summary(&foreign_root, Some(false));
-        assert_eq!(summary["tier"], json!("green"));
-        assert_eq!(summary["session_ids"], json!(["s-mine"]));
-        assert_eq!(summary["root_agent_ids"], json!(["root-other"]));
+        let summary = approval_summary(&live, Some(false));
+        assert_eq!(summary["session_ids"], json!(["af06fc75"]));
+        assert_eq!(summary["root_agent_ids"], json!(["29dfccaa"]));
 
-        // Same class, other containers/forms: nested metadata, a
-        // JSON-encoded trace string, an array claim, a numeric claim.
+        // Root claim in any container/form beside our session only:
+        // still mapped, still approvable.
         for item in [
+            json!({ "session_id": "s-mine", "root_agent_id": "root-1" }),
             json!({
                 "session_id": "s-mine",
-                "metadata": { "root_agent_id": "root-other" }
+                "metadata": { "root_agent_id": "root-1" }
             }),
             json!({
                 "session_id": "s-mine",
-                "runtime_request_trace": "{\"root_agent_id\":\"root-other\"}"
+                "runtime_request_trace": "{\"root_agent_id\":\"root-1\"}"
             }),
-            json!({ "session_id": "s-mine", "root_agent_ids": ["root-other"] }),
-            json!({ "session_id": "s-mine", "metadata": { "root_agent_id": 999 } }),
+            json!({ "session_ids": ["s-mine"], "root_agent_ids": ["root-1", "root-2"] }),
+        ] {
+            assert!(session_auto_approvable(&item, Some("s-mine")), "{item}");
+            assert_eq!(
+                watcher_pending_action(&item, Some("s-mine"), &empty, true, &empty, true),
+                WatcherPendingAction::TryAuto,
+                "{item}"
+            );
+        }
+
+        // Fail-closed side: a root claim never rescues a foreign,
+        // mixed, missing, or unknown session attribution.
+        for item in [
+            // Foreign session + any root.
+            json!({ "session_ids": ["s-other"], "root_agent_ids": ["root-1"] }),
+            json!({ "session_id": "s-other", "root_agent_id": "root-1" }),
+            // Mixed sessions + root.
+            json!({
+                "session_ids": ["s-mine", "s-other"],
+                "root_agent_ids": ["root-1"]
+            }),
+            json!({
+                "session_id": "s-mine",
+                "metadata": { "session_id": "s-other", "root_agent_id": "root-1" }
+            }),
+            // Root only, no session list: unscoped, never auto.
+            json!({ "root_agent_ids": ["root-1"] }),
+            json!({ "metadata": { "root_agent_id": "root-1" } }),
         ] {
             assert!(!session_auto_approvable(&item, Some("s-mine")), "{item}");
             assert_eq!(
@@ -3804,6 +3908,9 @@ mod tests {
                 "{item}"
             );
         }
+        // Unknown own session: nothing auto-approves, root or not.
+        assert!(!session_auto_approvable(&live, None));
+        assert!(!session_auto_approvable(&live, Some("  ")));
 
         // No root-agent claim: session all-match still auto-approves.
         let ours = json!({
@@ -3813,12 +3920,155 @@ mod tests {
         });
         assert!(session_auto_approvable(&ours, Some("s-mine")));
         assert_eq!(
-            watcher_pending_action(&ours, Some("s-mine"), &empty, true, &empty, true),
-            WatcherPendingAction::TryAuto
-        );
-        assert_eq!(
             approval_summary(&ours, Some(false))["root_agent_ids"],
             json!([])
+        );
+    }
+
+    #[test]
+    fn approval_extraction_merges_list_keys_pending_copy_wins() {
+        // Live 2026-12-27: muse_approvals polls reported
+        // pending_count=0 while the watcher sweep found the pending
+        // approval. First-key-wins extraction let one list key mask
+        // another; merging every key (pending copy wins on duplicate
+        // id) plus one shared pending filter makes list and sweep
+        // agree on the same payload by construction.
+        let item = json!({
+            "approval_id": "a-live", "status": "pending",
+            "method": "POST", "url": "https://httpbin.org/post",
+            "session_ids": ["af06fc75"], "root_agent_ids": ["29dfccaa"]
+        });
+        for payload in [
+            // Empty approvals list masking the pending list.
+            json!({ "approvals": [], "pending": [item.clone()] }),
+            // Decided copy in approvals/history, live copy in pending.
+            json!({
+                "approvals": [{ "approval_id": "a-live", "status": "approved" }],
+                "pending": [item.clone()],
+                "history": [{ "approval_id": "a-live", "status": "approved" }]
+            }),
+            // Pending copy first, decided duplicate later: still one.
+            json!({
+                "pending": [item.clone()],
+                "history": [{ "approval_id": "a-live", "status": "timed_out" }]
+            }),
+        ] {
+            let pending = pending_approval_items(&payload);
+            assert_eq!(pending.len(), 1, "{payload}");
+            assert_eq!(approval_id_of(&pending[0]), "a-live");
+            assert!(is_pending(&pending[0]));
+            // The list tool's count and the sweep's set are the same
+            // helper over the same payload.
+            assert_eq!(
+                extract_approval_items(&payload)
+                    .iter()
+                    .filter(|i| is_pending(i))
+                    .count(),
+                pending.len()
+            );
+        }
+        // No pending anywhere stays zero.
+        assert!(pending_approval_items(&json!({
+            "approvals": [{ "approval_id": "a1", "status": "approved" }],
+            "pending": []
+        }))
+        .is_empty());
+    }
+
+    #[test]
+    fn divergent_duplicate_pending_copies_union_and_veto() {
+        // Verifier-final B1 probe shape: benign GET/ours in
+        // `approvals`, foreign POST/other in `pending`, same id.
+        // First-pending-wins classified the benign copy green and
+        // auto-approved whatever the real approval was.
+        let payload = json!({
+            "approvals": [{
+                "approval_id": "a1", "status": "pending", "method": "GET",
+                "url": "https://example.com/",
+                "session_ids": ["s-mine"], "root_agent_ids": ["r1"]
+            }],
+            "pending": [{
+                "approval_id": "a1", "status": "pending", "method": "POST",
+                "url": "https://discord.com/api/channels/1/messages",
+                "session_ids": ["s-other"], "root_agent_ids": ["r-other"]
+            }]
+        });
+        let pending = pending_approval_items(&payload);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            approval_session_ids(&pending[0]),
+            vec!["s-mine".to_string(), "s-other".to_string()]
+        );
+        assert!(!session_auto_approvable(&pending[0], Some("s-mine")));
+        assert!(!session_auto_approvable(&pending[0], Some("s-other")));
+        // Worst tier of any copy wins: the Discord send is red.
+        let (_info, assessment) = approval_assessment_of(&pending[0]);
+        assert_eq!(assessment.tier, Tier::Red, "{}", assessment.reason);
+        let summary = approval_summary(&pending[0], Some(false));
+        assert_eq!(summary["divergent_duplicate_copies"], json!(true));
+        assert_eq!(summary["tier"], json!("red"));
+
+        // Identical duplicate copies stay one unmarked item.
+        let item = json!({
+            "approval_id": "a3", "status": "pending", "method": "GET",
+            "url": "https://example.com/", "session_ids": ["s-mine"]
+        });
+        let pending = pending_approval_items(&json!({
+            "approvals": [item.clone()], "pending": [item]
+        }));
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].get(DIVERGENT_DUPLICATE_KEY).is_none());
+        assert!(session_auto_approvable(&pending[0], Some("s-mine")));
+    }
+
+    #[test]
+    fn foreign_identity_in_container_or_prefixed_key_vetoes() {
+        // Verifier-final B2 probes: every shape below was invisible
+        // beside `session_ids=[ours]` + root before the fix.
+        let ours = "s-mine";
+        for foreign in [
+            json!({ "session_ids": [ours], "root_agent_ids": ["r1"],
+                    "thread": { "id": "s-other" } }),
+            json!({ "session_ids": [ours], "root_agent_ids": ["r1"],
+                    "session": { "id": "s-other" } }),
+            json!({ "session_ids": [ours], "root_agent_ids": ["r1"],
+                    "chat": { "id": "s-other" } }),
+            json!({ "session_ids": [ours], "root_agent_ids": ["r1"],
+                    "parent_session_id": "s-other" }),
+            json!({ "session_ids": [ours], "conversation_id": "s-other" }),
+            json!({ "session_ids": [ours], "owner_session_id": "s-other" }),
+            json!({ "session_ids": [ours],
+                    "metadata": { "session_ids": { "0": "s-other" } } }),
+            json!({ "session_ids": [ours],
+                    "metadata": { "session_id": { "value": "s-other" } } }),
+            json!({ "session_ids": [ours, { "id": "s-other" }] }),
+            json!({ "session_ids": [ours], "threads": [{ "id": "s-other" }] }),
+            json!({ "session_ids": [ours], "thread": { "id": 999 } }),
+        ] {
+            assert!(
+                !session_auto_approvable(&foreign, Some(ours)),
+                "foreign identity claim must veto: {foreign}"
+            );
+        }
+        // The same shapes carrying only our id still match; a
+        // root-agent object/id beside our session is root namespace,
+        // mapped through the session list, not a session veto.
+        for mine in [
+            json!({ "session_ids": [ours], "thread": { "id": ours } }),
+            json!({ "session_ids": [ours], "parent_session_id": ours }),
+            json!({ "session_ids": [ours], "conversation_id": ours }),
+            json!({ "session_ids": [ours], "root_agent": { "id": "r1" } }),
+            json!({ "session_ids": [ours], "root_agent_id": "r1" }),
+        ] {
+            assert!(
+                session_auto_approvable(&mine, Some(ours)),
+                "our identity in any shape must match: {mine}"
+            );
+        }
+        // Root ids are collected for display under the new shapes.
+        assert_eq!(
+            approval_root_agent_ids(&json!({ "root_agent": { "id": "r1" } })),
+            vec!["r1".to_string()]
         );
     }
 
@@ -3867,10 +4117,6 @@ mod tests {
                 "session_id": "s-mine",
                 "runtime_request_trace": "{\"sessionIds\":[\"s-other\"]}"
             }),
-            // Root-agent claims under ACP spellings veto too: this
-            // watcher cannot verify any root claim.
-            json!({ "session_id": "s-mine", "root-agent-id": "root-other" }),
-            json!({ "session_id": "s-mine", "metadata": { "rootAgentIds": ["root-other"] } }),
         ] {
             assert!(!session_auto_approvable(&item, Some("s-mine")), "{item}");
             assert_eq!(
@@ -3881,11 +4127,20 @@ mod tests {
                 "{item}"
             );
         }
+        // Root-agent claims under ACP spellings are recognized (for
+        // display/audit) and mapped through the session list: beside
+        // our session only they do not veto.
+        for item in [
+            json!({ "session_id": "s-mine", "root-agent-id": "root-1" }),
+            json!({ "session_id": "s-mine", "metadata": { "rootAgentIds": ["root-1"] } }),
+        ] {
+            assert!(session_auto_approvable(&item, Some("s-mine")), "{item}");
+        }
         assert_eq!(
             approval_root_agent_ids(&json!({
-                "session_id": "s-mine", "root-agent-id": "root-other"
+                "session_id": "s-mine", "root-agent-id": "root-1"
             })),
-            vec!["root-other".to_string()]
+            vec!["root-1".to_string()]
         );
         // Our id under the same spellings is still entirely ours.
         let ours = json!({

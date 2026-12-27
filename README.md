@@ -59,6 +59,25 @@ Credentials live in `~/.config/mused/` with `0600` permissions
 (`MUSED_CONFIG_DIR` to override). They are only sent to muse.ai and
 its gateway, and are never logged.
 
+### Multiple accounts
+
+One mused install can hold several Muse accounts, fully isolated per
+account (auth, sessions, projects, workspace sync state, approvals log):
+
+```sh
+mused --account beta login     # sign in as account "beta"
+mused --account beta doctor    # every command takes --account
+MUSED_ACCOUNT=beta mused acp   # or set it in the environment (MCP/ACP too)
+mused accounts                 # list accounts, active one marked *
+```
+
+State lives in `~/.config/mused/accounts/<name>/`; without `--account`
+everything uses `accounts/default/`, exactly as before. Account names
+are strict (`[A-Za-z0-9._-]`, no leading dot, no `..`). Run one
+`mused acp` / `mused mcp` process per account to use several accounts
+at the same time. A legacy `cookies.txt` in the config root is only
+ever used by the `default` account.
+
 ## Use it as MCP (supervisor pattern)
 
 Recommended: the **delegate profile** — 11 core tools (`muse_send`,
@@ -119,8 +138,10 @@ but tiered, not allow-all:
 | Red | payment/checkout, credentials/secrets, permanent deletion, force-push, sending messages/posts/email out, `sudo`/permission/account changes | **never auto-approved, in any mode** |
 | Unknown | anything not proven green/yellow/red | prompts a human |
 
-Every auto-approval is written to `approvals.log` in the config
-directory (best-effort, pattern-redacted — treat it as sensitive).
+Every auto-approval and manual prompt decision (allow or deny) is
+written to `approvals.log` (in the config
+directory for the default account, inside `accounts/<name>/` for other
+accounts; best-effort, pattern-redacted — treat it as sensitive).
 Approvals can only ever be allowed **once**; there is no
 always/session/domain allow.
 
@@ -142,6 +163,8 @@ Every command accepts `--json`. Run `mused <command> --help` for options.
 | Command | What it does |
 | --- | --- |
 | `login` / `logout` | Sign in (browser or `--manual`) / clear the session |
+| `accounts` | List accounts, active marked, auth presence only |
+| `--account <name>` | Global flag: use that account for any command |
 | `doctor` / `usage` / `wake` | Health, quota, wake a sleeping VM |
 | `threads` / `send` / `history` | Threads, send prompts/files, read history |
 | `files` / `upload` / `download` | Move files between you and the Muse workspace |
@@ -160,18 +183,25 @@ Every command accepts `--json`. Run `mused <command> --help` for options.
 | `MUSED_MCP_PROFILE` | `full` | `delegate` = 11 tools, `full` = 27 |
 | `MUSED_DESKTOP_TOOLS` | `0` | `1` exposes the 19 `desktop.*` computer-use tools |
 | `MUSED_ALLOW_SECRET_READ` | `0` | `1` lifts the secret-path denylist (`.env`, keys, `.ssh`, …) |
+| `MUSED_ACCOUNT` | `default` | Active account (`--account` overrides) |
 | `MUSED_CONFIG_DIR` | `~/.config/mused` | State and credentials |
 
 ## Status and limitations
 
-Tested: build + 313 automated tests, live login/doctor, MCP delegation
-with file download and follow-up, ACP session in `smart` mode.
+Tested: build + 356 automated tests, and live on Linux (2026-12-27):
+MCP delegation with a non-Muse supervisor, direct ACP prompts in the
+T3 Code and Troupe UIs, restart recovery, cancel mid-turn, red-tier
+prompts in `smart` and `full_auto`, approval-watcher auto-approve on a
+real Sentinel prompt, image generation with verified download,
+research/browser/files/memory/scheduled tasks, desktop screenshot
+opt-in, and multi-account isolation with a dummy account. Full matrix:
+[docs/TESTING.md](docs/TESTING.md).
 
-Not yet proven live: approval-watcher auto-approve on a real prompt,
-image/video generation (depends on account and region — video is
-region-blocked on some accounts), the T3 Code UI itself, Windows/macOS
-builds of this fork. No multi-account support yet. The Muse protocol
-is unversioned; a server-side change can break this fork without notice.
+Limits: video generation is region-blocked on some accounts (the
+service refuses; mused reports that honestly). Windows/macOS builds
+of this fork are unproven. Two real accounts live at once are unproven
+(isolation is proven with a dummy). The Muse protocol is unversioned;
+a server-side change can break this fork without notice.
 
 ## License
 

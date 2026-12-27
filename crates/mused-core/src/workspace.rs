@@ -220,7 +220,7 @@ pub fn get_direct_sync_limit(env: Option<&EnvMap>) -> usize {
     .max(1) as usize
 }
 
-/// Persistent hash store for delta-syncing local workspaces (`accounts/default/workspaces.json`).
+/// Persistent hash store for delta-syncing local workspaces (`accounts/<account>/workspaces.json`).
 #[derive(Debug, Clone)]
 pub struct WorkspaceStateStore {
     pub path: PathBuf,

@@ -1,4 +1,4 @@
-//! Persistent ACP session store (`accounts/default/sessions.json`) and native ACP modes.
+//! Persistent ACP session store (`accounts/<account>/sessions.json`) and native ACP modes.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -166,7 +166,7 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Atomic `0600` file-locked store for `accounts/default/sessions.json`.
+/// Atomic `0600` file-locked store for `accounts/<account>/sessions.json`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     pub path: PathBuf,

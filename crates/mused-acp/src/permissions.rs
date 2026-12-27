@@ -8,7 +8,8 @@
 //! `MUSED_SMART_APPROVE=0` kill switch is set. The kill switch also stops
 //! remembered-allow and read-only bypasses in every mode (a remembered
 //! deny stays fail-closed). Every auto-approval — smart, `auto_edits`,
-//! `full_auto`, or remembered — is appended to `approvals.log`.
+//! `full_auto`, or remembered — and every manual prompt decision
+//! (allow or deny) is appended to `approvals.log`.
 //! `force_prompt` always prompts. A patch that deletes a file is red in
 //! every mode; a patch rename/copy is at least yellow. Egress approvals
 //! are one-shot only (`allow_once`/`reject_once`) at every tier: no
@@ -1625,8 +1626,9 @@ struct GateState {
 #[derive(Debug)]
 pub struct PermissionGate {
     default_mode: AcpMode,
-    /// Directory receiving the smart auto-approval log (`approvals.log`).
-    config_dir: PathBuf,
+    /// Directory receiving `approvals.log` (per-account; see
+    /// `MusedPaths::approvals_log_dir`).
+    approvals_log_dir: PathBuf,
     /// Injected environment (when present) for the smart-approve kill switch.
     env: Option<EnvMap>,
     state: RwLock<GateState>,
@@ -1637,25 +1639,25 @@ impl PermissionGate {
         let mode = default_mode.unwrap_or_else(|| AcpMode::from_env(env));
         Self {
             default_mode: mode,
-            config_dir: resolve_paths(env).config_dir,
+            approvals_log_dir: resolve_paths(env).approvals_log_dir,
             env: env.cloned(),
             state: RwLock::new(GateState::default()),
         }
     }
 
-    /// Override the config directory used for the auto-approval log.
-    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
-        self.config_dir = config_dir;
+    /// Override the directory used for the auto-approval log.
+    pub fn with_approvals_log_dir(mut self, dir: PathBuf) -> Self {
+        self.approvals_log_dir = dir;
         self
     }
 
-    /// Set the config directory used for the auto-approval log.
-    pub fn set_config_dir(&mut self, config_dir: PathBuf) {
-        self.config_dir = config_dir;
+    /// Set the directory used for the auto-approval log.
+    pub fn set_approvals_log_dir(&mut self, dir: PathBuf) {
+        self.approvals_log_dir = dir;
     }
 
-    pub fn config_dir(&self) -> &Path {
-        &self.config_dir
+    pub fn approvals_log_dir(&self) -> &Path {
+        &self.approvals_log_dir
     }
 
     /// `true` unless the `MUSED_SMART_APPROVE=0|false|off|no` kill switch is set.
@@ -1908,7 +1910,8 @@ impl PermissionGate {
         (worst_info, worst)
     }
 
-    /// Append an auto-approval to `<config_dir>/approvals.log`, tagged with
+    /// Append an auto-approval to `approvals.log` in the account's log
+    /// directory, tagged with
     /// its source (`smart`, `auto_edits`, `full_auto`, `remembered_allow`,
     /// `read_only`, ...) in the recorded reason. ALL auto-approvals go
     /// through here, not just smart ones.
@@ -1917,7 +1920,22 @@ impl PermissionGate {
             tier: assessment.tier,
             reason: format!("{} [auto:{source}]", assessment.reason),
         };
-        approval::log_auto_approval(&self.config_dir, info, &tagged);
+        approval::log_auto_approval(&self.approvals_log_dir, info, &tagged);
+    }
+
+    /// Append a manual prompt decision (allow or deny) to the same
+    /// `approvals.log`, marked `[manual:<option_id>]`. Same
+    /// best-effort, pattern-redacted, `0600` writer as auto-approvals:
+    /// a failed write never changes the decision. Before this, a
+    /// manual deny left no audit trace at all (live 2026-12-27).
+    pub(crate) fn log_manual(&self, info: &ApprovalInfo, assessment: &Assessment, option_id: &str) {
+        let tagged = Assessment {
+            tier: assessment.tier,
+            reason: format!("{} [manual:{option_id}]", assessment.reason),
+        };
+        let mut logged_info = info.clone();
+        logged_info.description = format!("manual: {}", logged_info.description);
+        approval::log_auto_approval(&self.approvals_log_dir, &logged_info, &tagged);
     }
 
     pub fn get_mode(&self, session_id: &str) -> AcpMode {
@@ -2218,6 +2236,15 @@ impl PermissionGate {
                 }
             }
         };
+
+        // Audit manual decisions: an explicit allow/deny at the
+        // prompt is recorded like an auto-approval. Cancelled and
+        // unsupported outcomes are not decisions and stay unlogged,
+        // as do remembered (cached) outcomes above — the original
+        // manual decision that set the cache was logged then.
+        if !decision.cancelled && decision.option_id != "unsupported" {
+            self.log_manual(&info, &assessment, &decision.option_id);
+        }
 
         if cacheable
             && matches!(

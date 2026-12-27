@@ -18,8 +18,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
 use crate::config::{
-    atomic_write_text, ensure_private_dir, file_lock, home_from_env, load_config_at,
-    resolve_cookies_path, resolve_paths, EnvMap, MusedPaths, DEFAULT_ACCOUNT,
+    atomic_write_text, config_vm_id, ensure_private_dir, file_lock, home_from_env, load_config_at,
+    resolve_cookies_path, resolve_paths, EnvMap, MusedPaths,
 };
 use crate::error::MusedError;
 use crate::gateway::{
@@ -34,7 +34,7 @@ const CDP_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_CDP_PORTS: &[u16] = &[9222];
 
-/// Single normalized cookie entry persisted in `accounts/default/auth.json`.
+/// Single normalized cookie entry persisted in `accounts/<account>/auth.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CookieRecord {
     pub name: String,
@@ -55,7 +55,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Versioned `auth.json` payload stored at `~/.config/mused/accounts/default/auth.json`.
+/// Versioned `auth.json` payload stored at `~/.config/mused/accounts/<account>/auth.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AuthStorePayload {
     pub version: u32,
@@ -70,6 +70,9 @@ pub struct AuthStorePayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginResult {
     pub ok: bool,
+    /// Account the credentials were saved under.
+    #[serde(default)]
+    pub account: String,
     pub method: String,
     pub auth_file: PathBuf,
     pub cookie_count: usize,
@@ -87,6 +90,9 @@ pub struct LoginResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogoutResult {
     pub ok: bool,
+    /// Account whose saved session was removed.
+    #[serde(default)]
+    pub account: String,
     pub removed: bool,
     pub removed_backup: bool,
     pub auth_file: PathBuf,
@@ -710,7 +716,7 @@ fn jar_to_cookie_header(jar: &[CookieRecord]) -> String {
         .join("; ")
 }
 
-/// Save normalized cookies atomically (`0600`) to `accounts/default/auth.json` (backing up prior file
+/// Save normalized cookies atomically (`0600`) to `accounts/<account>/auth.json` (backing up prior file
 /// to `.bak` during save and removing stale `.bak` when `clean_backup == true`).
 pub fn save_auth_file(
     cookies: &[CookieRecord],
@@ -737,7 +743,7 @@ fn save_auth_file_opts(
 
     let payload = AuthStorePayload {
         version: 1,
-        account: DEFAULT_ACCOUNT.to_string(),
+        account: paths.account.clone(),
         vm_id: vm_id.map(str::to_string),
         updated_at: Utc::now().to_rfc3339(),
         cookies: deduped,
@@ -1452,6 +1458,7 @@ pub async fn login_via_cdp(opts: CdpLoginOptions) -> Result<LoginResult, MusedEr
 
                 break Ok(LoginResult {
                     ok: true,
+                    account: resolve_paths(opts.env.as_ref()).account,
                     method: if attached_existing {
                         "cdp_attach".to_string()
                     } else {
@@ -1519,6 +1526,7 @@ pub async fn login_manual_with_base(
 
     Ok(LoginResult {
         ok: true,
+        account: resolve_paths(env).account,
         method: "manual".to_string(),
         auth_file,
         cookie_count,
@@ -1530,7 +1538,7 @@ pub async fn login_manual_with_base(
     })
 }
 
-/// Delete only the primary `auth.json` (and `auth.json.bak`), preserving any legacy `cookies.txt`.
+/// Delete only the active account's `auth.json` (and `auth.json.bak`), preserving any legacy `cookies.txt` and every other account.
 pub fn logout(env: Option<&EnvMap>) -> Result<LogoutResult, MusedError> {
     let paths = resolve_paths(env);
     let primary = paths.auth_file;
@@ -1549,6 +1557,7 @@ pub fn logout(env: Option<&EnvMap>) -> Result<LogoutResult, MusedError> {
 
     Ok(LogoutResult {
         ok: true,
+        account: paths.account,
         removed,
         removed_backup,
         auth_file: primary,
@@ -1603,12 +1612,7 @@ pub async fn wake_vm(
     let http = build_no_redirect_http_client()?;
     let access_token = fetch_access_token_with_base(&http, MUSE_BASE_URL, &cookies).await?;
 
-    let vm_id = match cfg
-        .get("vm_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let vm_id = match config_vm_id(&cfg, paths, env) {
         Some(id) => id.to_string(),
         None => {
             let info = fetch_session_info_with_base(&http, MUSE_BASE_URL, &cookies).await?;
@@ -1697,12 +1701,7 @@ pub async fn connect_gateway(
         )));
     }
     let cookies = load_cookies(&cookies_path)?;
-    let mut vm_id = cfg
-        .get("vm_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let mut vm_id = config_vm_id(&cfg, paths, env);
 
     match Gateway::connect(&cookies, vm_id.as_deref()).await {
         Ok(gw) => return Ok(gw),

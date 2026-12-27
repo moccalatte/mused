@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use mused_core::auth::check_cookies_valid;
-use mused_core::config::{env_int, load_config_at, EnvMap, MusedPaths};
+use mused_core::config::{config_vm_id, env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
     is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
@@ -290,7 +290,7 @@ impl MuseBackend for MuseClientBackend {
         }
         load_config_at(&self.client.paths, self.client.env.as_ref())
             .ok()
-            .and_then(|c| c.get("vm_id").and_then(|v| v.as_str()).map(str::to_string))
+            .and_then(|c| config_vm_id(&c, &self.client.paths, self.client.env.as_ref()))
     }
 
     async fn push_cwd(
@@ -480,7 +480,8 @@ impl MuseACPAgent {
         let session_store = SessionStore::new(paths.sessions_file.clone());
         let workspace_store = WorkspaceStateStore::new(paths.workspaces_file.clone());
         let permissions = Arc::new(
-            PermissionGate::new(default_mode, env).with_config_dir(paths.config_dir.clone()),
+            PermissionGate::new(default_mode, env)
+                .with_approvals_log_dir(paths.approvals_log_dir.clone()),
         );
 
         Self {
@@ -825,7 +826,13 @@ impl MuseACPAgent {
                 id: "mused-login".to_string(),
                 name: "mused login".to_string(),
                 description: "Run mused login to sign in to Muse".to_string(),
-                args: vec!["--login".to_string()],
+                // Pin the account explicitly: the terminal auth helper is
+                // a fresh process and may not inherit MUSED_ACCOUNT.
+                args: vec![
+                    "--login".to_string(),
+                    "--account".to_string(),
+                    self.backend.paths().account.clone(),
+                ],
                 method_type: "terminal".to_string(),
             }],
             meta: Some(json!({ "steering": { "supported": true } })),
@@ -846,10 +853,12 @@ impl MuseACPAgent {
         let (ok, _) = self.backend.check_auth().await;
         if ok {
             let vm_id = self.backend.vm_id().await.unwrap_or_default();
-            let label = if vm_id.is_empty() {
-                "Muse".to_string()
-            } else {
-                format!("Muse ({vm_id})")
+            let account = &self.backend.paths().account;
+            let label = match (account.as_str(), vm_id.is_empty()) {
+                ("default", true) => "Muse".to_string(),
+                ("default", false) => format!("Muse ({vm_id})"),
+                (name, true) => format!("Muse [{name}]"),
+                (name, false) => format!("Muse [{name}] ({vm_id})"),
             };
             Ok(AuthStatusResult {
                 state: "authenticated".to_string(),

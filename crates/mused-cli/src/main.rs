@@ -12,9 +12,9 @@ use clap::{Args, ColorChoice, CommandFactory, Parser, Subcommand, ValueEnum};
 use mused_acp::live_browser::{LiveBrowserServer, MuseClientLiveBrowserBackend};
 use mused_acp::{run_acp_stdio, AcpServerConfig};
 use mused_cli::formatters::{
-    format_activity_text, format_config_text, format_doctor_text, format_files_text,
-    format_generic_text, format_history_text, format_json, format_login_text, format_logout_text,
-    format_memory_text, format_permissions_text, format_push_cwd_dry_run_text,
+    format_accounts_text, format_activity_text, format_config_text, format_doctor_text,
+    format_files_text, format_generic_text, format_history_text, format_json, format_login_text,
+    format_logout_text, format_memory_text, format_permissions_text, format_push_cwd_dry_run_text,
     format_push_cwd_text, format_send_text, format_skills_text, format_task_runs_text,
     format_tasks_text, format_threads_text, format_transfer_text, format_update_text,
     format_usage_text, format_wake_text, render_ascii_progress_bar,
@@ -24,10 +24,11 @@ use mused_core::approval::{
     Tier,
 };
 use mused_core::{
-    discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
-    login_manual, login_via_cdp, logout, push_cwd_to_vm, resolve_paths, scan_workspace_files,
-    sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions, WorkspaceStateStore,
-    VERSION,
+    account_name_from_env, discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes,
+    is_syncable_project_dir, list_accounts, login_manual, login_via_cdp, logout, push_cwd_to_vm,
+    resolve_paths, scan_workspace_files, sync_skills_to_vm, try_resolve_paths,
+    validate_account_name, CdpLoginOptions, MuseClient, MusedError, SendOptions,
+    WorkspaceStateStore, ACCOUNT_ENV, VERSION,
 };
 use mused_mcp::{serve_mcp, McpProfile, McpServerConfig, McpTransport};
 use serde_json::{json, Value};
@@ -65,6 +66,12 @@ struct Cli {
     /// human; equivalent to MUSED_SMART_APPROVE=0 for this process)
     #[arg(long = "no-smart-approve", global = true)]
     no_smart_approve: bool,
+
+    /// Account to use: isolated state under <config_dir>/accounts/<name>/
+    /// (default: "default", or MUSED_ACCOUNT). Applies to every command,
+    /// including login/logout/acp/mcp.
+    #[arg(long, global = true, value_name = "NAME")]
+    account: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -145,8 +152,11 @@ enum Commands {
     /// Sign in to Muse via browser or manual cookie import
     Login(LoginArgs),
 
-    /// Remove the saved Muse session
+    /// Remove the saved Muse session (active account only)
     Logout,
+
+    /// List accounts and which one is active (auth presence only)
+    Accounts,
 
     /// Check authentication, session info, usage summary, and Muse VM health
     Doctor,
@@ -690,6 +700,31 @@ fn main() {
         std::env::set_var("MUSED_SMART_APPROVE", "0");
     }
 
+    // Resolve the account before any command runs: --account wins over
+    // MUSED_ACCOUNT, both are validated strictly, and an invalid name is
+    // a clean error here instead of a silent fallback to another
+    // account's credentials. The validated name is exported back into
+    // the environment so every library path resolution agrees.
+    let account = match &cli.account {
+        Some(name) => validate_account_name(name),
+        None => account_name_from_env(None),
+    };
+    match account {
+        Ok(name) => std::env::set_var(ACCOUNT_ENV, name),
+        Err(err) => {
+            emit_error(&err.to_string(), "invalid_arguments", cli.json);
+            std::process::exit(EXIT_ERROR);
+        }
+    }
+    // Path resolution can still reject the account (a case-variant
+    // folder already on disk would alias another account on a
+    // case-insensitive filesystem); surface that as the same clean
+    // error instead of a panic deep inside a command.
+    if let Err(err) = try_resolve_paths(None) {
+        emit_error(&err.to_string(), "invalid_arguments", cli.json);
+        std::process::exit(EXIT_ERROR);
+    }
+
     init_tracing(cli.verbose);
 
     let as_json = cli.json;
@@ -759,6 +794,27 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 Ok(EXIT_OK)
             }
         },
+        Commands::Accounts => {
+            let paths = resolve_paths(None);
+            let accounts: Vec<Value> = list_accounts(&paths)
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "name": a.name,
+                        "active": a.active,
+                        "auth_present": a.auth_present,
+                        "account_dir": a.account_dir.display().to_string(),
+                    })
+                })
+                .collect();
+            let val = json!({
+                "ok": true,
+                "active_account": paths.account,
+                "accounts": accounts,
+            });
+            emit(&val, &format_accounts_text(&val), as_json);
+            Ok(EXIT_OK)
+        }
         Commands::Logout => {
             let res = logout(None)?;
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({"ok": true}));
@@ -1266,7 +1322,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     };
                     let mut logged_info = info;
                     logged_info.description = format!("manual: {}", logged_info.description);
-                    log_auto_approval(&client.paths.config_dir, &logged_info, &manual);
+                    log_auto_approval(&client.paths.approvals_log_dir, &logged_info, &manual);
                     emit(&r, &format_generic_text(&r), as_json);
                     Ok(EXIT_OK)
                 }
@@ -1581,11 +1637,16 @@ fn normalize_permissions_decision(
 }
 
 /// Approval items from a gateway payload (array root, or an object
-/// wrapping the list under a known key). Mirrors the MCP watcher shapes.
+/// wrapping lists under known keys). All list keys are merged, like
+/// the MCP/ACP extraction: first-list-wins could hide a divergent
+/// pending copy of the same id under another key (verifier-final B1).
+/// Copies are kept separate here; the caller classifies every copy
+/// of the decided id and keeps the worst tier.
 fn cli_approval_items(payload: &Value) -> Vec<Value> {
     if let Some(arr) = payload.as_array() {
         return arr.iter().filter(|i| i.is_object()).cloned().collect();
     }
+    let mut out = Vec::new();
     if let Some(obj) = payload.as_object() {
         for key in [
             "approvals",
@@ -1597,11 +1658,11 @@ fn cli_approval_items(payload: &Value) -> Vec<Value> {
             "data",
         ] {
             if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-                return arr.iter().filter(|i| i.is_object()).cloned().collect();
+                out.extend(arr.iter().filter(|i| i.is_object()).cloned());
             }
         }
     }
-    Vec::new()
+    out
 }
 
 /// First non-empty string field among `keys`, searching the item and its
@@ -1670,6 +1731,40 @@ fn cli_approval_info(item: &Value) -> ApprovalInfo {
     info
 }
 
+/// Worst-tier assessment over every copy of `approval_id` in the
+/// payload, across every list key: a benign duplicate must not
+/// relabel a divergent red copy in the decision log
+/// (verifier-final B1).
+fn cli_worst_approval_assessment(
+    payload: &Value,
+    approval_id: &str,
+) -> Option<(ApprovalInfo, Assessment)> {
+    let rank = |tier: Tier| match tier {
+        Tier::Green => 0,
+        Tier::Yellow => 1,
+        Tier::Unknown => 2,
+        Tier::Red => 3,
+    };
+    let mut worst: Option<(ApprovalInfo, Assessment)> = None;
+    for item in cli_approval_items(payload).into_iter().filter(|item| {
+        ["approval_id", "id"].iter().any(|key| {
+            item.get(*key).is_some_and(|v| {
+                v.as_str().map(str::trim).is_some_and(|s| s == approval_id) || *v == approval_id
+            })
+        })
+    }) {
+        let info = cli_approval_info(&item);
+        let assessment = classify(&info);
+        if worst
+            .as_ref()
+            .is_none_or(|(_, current)| rank(assessment.tier) > rank(current.tier))
+        {
+            worst = Some((info, assessment));
+        }
+    }
+    worst
+}
+
 /// Tier assessment for a manual CLI decision, from the pending list.
 /// Approval not found or lookup failed = unknown tier (the once-only
 /// decision still proceeds as an explicit human action, logged as such).
@@ -1690,24 +1785,10 @@ async fn cli_manual_approval_assessment(
         )
     };
     match client.permissions_approvals(false).await {
-        Ok(payload) => {
-            let found = cli_approval_items(&payload).into_iter().find(|item| {
-                ["approval_id", "id"].iter().any(|key| {
-                    item.get(*key).is_some_and(|v| {
-                        v.as_str().map(str::trim).is_some_and(|s| s == approval_id)
-                            || *v == approval_id
-                    })
-                })
-            });
-            match found {
-                Some(item) => {
-                    let info = cli_approval_info(&item);
-                    let assessment = classify(&info);
-                    (info, assessment)
-                }
-                None => unknown("approval not found in pending list at decision time"),
-            }
-        }
+        Ok(payload) => match cli_worst_approval_assessment(&payload, approval_id) {
+            Some(found) => found,
+            None => unknown("approval not found in pending list at decision time"),
+        },
         Err(_) => unknown("pending lookup failed before manual decision"),
     }
 }
@@ -1786,5 +1867,26 @@ mod tests {
         let info = cli_approval_info(&items[0]);
         assert_eq!(info.method.as_deref(), Some("GET"));
         assert_eq!(info.url.as_deref(), Some("https://example.com/x"));
+    }
+
+    #[test]
+    fn cli_manual_assessment_keeps_worst_divergent_copy() {
+        // Verifier-final B1 on the CLI manual path: benign copy in
+        // `approvals`, red copy of the same id in `pending` — the
+        // logged tier must be the red copy's, not the first found.
+        let payload = json!({
+            "approvals": [{
+                "approval_id": "a1", "status": "pending", "method": "GET",
+                "url": "https://example.com/"
+            }],
+            "pending": [{
+                "approval_id": "a1", "status": "pending", "method": "POST",
+                "url": "https://discord.com/api/channels/1/messages"
+            }]
+        });
+        let (info, assessment) = cli_worst_approval_assessment(&payload, "a1").expect("a1 found");
+        assert_eq!(assessment.tier, Tier::Red, "{}", assessment.reason);
+        assert_eq!(info.method.as_deref(), Some("POST"));
+        assert!(cli_worst_approval_assessment(&payload, "nope").is_none());
     }
 }

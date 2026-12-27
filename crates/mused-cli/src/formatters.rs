@@ -414,7 +414,16 @@ pub fn format_doctor_text(data: &Value) -> String {
         _ => vm_status.to_string(),
     };
 
-    let mut rows: Vec<(&str, String)> = vec![("Auth", auth_text), ("Cookies", cookies_path)];
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if let Some(account) = data
+        .get("account")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        rows.push(("Account", account.to_string()));
+    }
+    rows.push(("Auth", auth_text));
+    rows.push(("Cookies", cookies_path));
     if let Some(vm_id) = data
         .get("vm_id")
         .and_then(|v| v.as_str())
@@ -493,6 +502,13 @@ pub fn format_login_text(data: &Value) -> String {
         .map(|v| val_str(Some(v)))
         .unwrap_or_default();
     let mut rows: Vec<(&str, String)> = vec![
+        (
+            "Account",
+            data.get("account")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string(),
+        ),
         ("Status", header),
         (
             "Method",
@@ -528,6 +544,47 @@ pub fn format_logout_text(data: &Value) -> String {
         lines.push(format!("Removed backup cookies file: {cookies_path}.bak"));
     }
     lines.join("\n")
+}
+
+/// Render `mused accounts`: one row per account, `*` marks the active
+/// one, auth is presence-only (cookie contents are never read).
+pub fn format_accounts_text(data: &Value) -> String {
+    let Some(items) = data.get("accounts").and_then(|v| v.as_array()) else {
+        return "No accounts found.".to_string();
+    };
+    if items.is_empty() {
+        return "No accounts found.".to_string();
+    }
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let active = item
+                .get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            vec![
+                if active {
+                    "*".to_string()
+                } else {
+                    String::new()
+                },
+                val_str(item.get("name")),
+                if item
+                    .get("auth_present")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    "logged in".to_string()
+                } else {
+                    "no auth".to_string()
+                },
+                val_str(item.get("account_dir")),
+            ]
+        })
+        .collect();
+    let mut out = format_table(&["", "Account", "Auth", "Directory"], &rows);
+    out.push_str("\n* = active account (--account <name> or MUSED_ACCOUNT)");
+    out
 }
 
 pub fn format_wake_text(data: &Value) -> String {

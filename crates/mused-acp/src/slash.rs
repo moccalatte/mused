@@ -9,6 +9,7 @@ use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use mused_core::approval::{ApprovalAction, ApprovalInfo, Assessment, Tier};
 use mused_core::config::{env_int, EnvMap};
 use mused_core::context_files::{discover_context_files, resolve_append_prompt};
 use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
@@ -1637,6 +1638,56 @@ pub async fn handle_slash_command(
                 };
             }
 
+            // Classify from the pending payload when available so the
+            // manual decision is audit-logged with its tier, like
+            // muse_approve. Best-effort: a failed lookup logs unknown
+            // and never blocks the decision.
+            let (log_info, log_assessment) = match ctx
+                .backend
+                .call_json("egress.approvals", None, None, None, None)
+                .await
+            {
+                Ok(raw) => match extract_pending_approvals(&raw)
+                    .into_iter()
+                    .find(|item| approval_id_of(item) == *approval_id)
+                {
+                    Some(item) => {
+                        let mut req = PermissionRequest::new(
+                            sid,
+                            PermissionAction::MuseEgress,
+                            format_approval_title(&item),
+                        );
+                        req.raw_input = Some(item);
+                        ctx.permissions.classify_request(&req)
+                    }
+                    None => (
+                        ApprovalInfo::new(
+                            ApprovalAction::Egress,
+                            format!(
+                                "slash /approve for approval {approval_id} (not in pending list)"
+                            ),
+                        ),
+                        Assessment {
+                            tier: Tier::Unknown,
+                            reason: "approval not found in pending list at decision time"
+                                .to_string(),
+                        },
+                    ),
+                },
+                Err(_) => (
+                    ApprovalInfo::new(
+                        ApprovalAction::Egress,
+                        format!(
+                            "slash /approve for approval {approval_id} (pending lookup failed)"
+                        ),
+                    ),
+                    Assessment {
+                        tier: Tier::Unknown,
+                        reason: "pending lookup failed before manual decision".to_string(),
+                    },
+                ),
+            };
+
             let body = map_egress_decision(&decision_arg);
             let mut params = HashMap::new();
             params.insert("approval_id".to_string(), approval_id.clone());
@@ -1656,6 +1707,10 @@ pub async fn handle_slash_command(
                         .get("decision")
                         .and_then(|v| v.as_str())
                         .unwrap_or(&decision_arg);
+                    // Manual slash decisions are audit-logged like
+                    // every other manual decision (allow and deny).
+                    ctx.permissions
+                        .log_manual(&log_info, &log_assessment, dec_str);
                     emit_text(
                         &ctx.sink,
                         sid,

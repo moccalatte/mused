@@ -40,10 +40,11 @@ pub use auth::{
 };
 pub use client::{redact_sensitive, MuseClient, SendOptions};
 pub use config::{
-    atomic_write_json, atomic_write_text, ensure_private_dir, env_bool, env_float, env_int,
-    file_lock, load_config, load_config_at, read_json_file, resolve_auth_path,
-    resolve_cookies_path, resolve_paths, save_config, save_config_at, EnvMap, MusedPaths,
-    DEFAULT_ACCOUNT,
+    account_name_from_env, atomic_write_json, atomic_write_text, config_vm_id, ensure_private_dir,
+    env_bool, env_float, env_int, file_lock, list_accounts, load_config, load_config_at,
+    read_json_file, resolve_auth_path, resolve_cookies_path, resolve_paths, save_config,
+    save_config_at, try_resolve_paths, validate_account_name, AccountInfo, EnvMap, MusedPaths,
+    ACCOUNT_ENV, DEFAULT_ACCOUNT, MAX_ACCOUNT_NAME_LEN,
 };
 pub use context_files::{
     build_append_prompt, build_context_files_prompt, discover_context_files, resolve_append_prompt,
@@ -58,14 +59,15 @@ pub use gateway::{
     NOISE_CHUNK_SIZE, USER_AGENT,
 };
 pub use media::{
-    collect_turn_reply, compute_safe_remainder, download_dir_for, download_file_bounded,
-    download_reply_resources, event_session_id, event_text, extract_history_events,
-    extract_transcript_text, extract_widget_choices, format_size, guess_mime_type,
-    is_commentary_payload, is_main_stream_surface, is_reply, is_streaming_reply,
-    latest_commentary_after, latest_streaming_reply, normalize_remote_path, parse_chat_event,
-    parse_resources, render_plain_text_choices, replace_widget_tokens, upload_bytes_chunked,
-    upload_file_chunked, ChoiceOption, ParsedChatEvent, PlainTextChoiceStreamFilter,
-    StreamTextDeduper, DEFAULT_MAX_AUTO_BYTES, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    collect_reply_after_prompt, collect_turn_reply, compute_safe_remainder, download_dir_for,
+    download_file_bounded, download_reply_resources, event_message_ids, event_seq,
+    event_session_id, event_text, extract_history_events, extract_transcript_text,
+    extract_widget_choices, find_prompt_event, format_size, guess_mime_type, is_commentary_payload,
+    is_main_stream_surface, is_reply, is_streaming_reply, latest_commentary_after,
+    latest_streaming_reply, normalize_remote_path, parse_chat_event, parse_resources,
+    render_plain_text_choices, replace_widget_tokens, upload_bytes_chunked, upload_file_chunked,
+    ChoiceOption, ParsedChatEvent, PlainTextChoiceStreamFilter, StreamTextDeduper,
+    DEFAULT_MAX_AUTO_BYTES, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
     STREAM_CAPABILITIES,
 };
 pub use projects::{ProjectEntry, ProjectStore};
