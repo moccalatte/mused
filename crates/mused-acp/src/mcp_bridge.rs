@@ -2519,13 +2519,14 @@ impl SessionMcpBridge {
         local_fs: Option<Arc<ConfinedWorkspaceFS>>,
         env: Option<&EnvMap>,
     ) -> Self {
-        let timeout_secs = env_float("MUSED_MCP_TIMEOUT", DEFAULT_MCP_TIMEOUT_SECS, env).max(0.5);
+        let timeout_secs =
+            env_float("MUSED_MCP_TIMEOUT", DEFAULT_MCP_TIMEOUT_SECS, env).clamp(0.5, 86_400.0);
         let discover_secs = env_float(
             "MUSED_MCP_DISCOVER_TIMEOUT",
             DEFAULT_MCP_DISCOVER_TIMEOUT_SECS,
             env,
         )
-        .max(0.5);
+        .clamp(0.5, 86_400.0);
         let result_max_chars = env_int(
             "MUSED_MCP_RESULT_MAX_CHARS",
             DEFAULT_MCP_RESULT_MAX_CHARS as i64,

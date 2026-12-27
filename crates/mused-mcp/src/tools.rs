@@ -3016,7 +3016,16 @@ fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
 }
 
 fn arg_f64(args: &Value, key: &str, default: f64) -> f64 {
-    args.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+    // Clamp to a sane finite range: every caller feeds this into
+    // `Duration::from_secs_f64`, which panics on huge values — a
+    // single `timeout: 1e308` tool argument used to kill the whole
+    // MCP server process (2026-12-28 sweep). Non-finite JSON numbers
+    // cannot arrive, but the filter keeps the invariant local.
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .clamp(0.0, 86_400.0)
 }
 
 fn arg_usize(args: &Value, key: &str) -> Option<usize> {

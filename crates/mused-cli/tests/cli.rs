@@ -611,13 +611,13 @@ fn cli_accounts_lists_active_and_auth_presence_without_cookie_contents() {
     fs::write(beta_dir.join("auth.json"), "DUMMY-SECRET-COOKIE").unwrap();
     fs::create_dir_all(cfg.join("accounts").join("alpha")).unwrap();
 
-    // Default active: beta shows logged in, default is the active row.
+    // Default active: beta shows an auth file present, default is the active row.
     let out = mused_cmd(&tmp).arg("accounts").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     assert_no_ansi(&text);
     assert!(text.contains("beta"), "{text}");
-    assert!(text.contains("logged in"), "{text}");
+    assert!(text.contains("auth file present"), "{text}");
     assert!(text.contains("alpha"), "{text}");
     assert!(text.contains("no auth"), "{text}");
     assert!(!text.contains("DUMMY-SECRET-COOKIE"), "{text}");
@@ -733,4 +733,66 @@ fn cli_login_and_logout_are_scoped_to_the_selected_account() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(!beta_auth.exists());
+}
+
+#[test]
+fn cli_float_flags_reject_non_finite_and_absurd_values_without_panicking() {
+    // Regression (2026-12-28 sweep): `serve --timeout inf` panicked in
+    // Duration::from_secs_f64 and `--timeout nan` silently became 1s.
+    let tmp = TempDir::new().unwrap();
+    for args in [
+        vec!["serve", "--timeout", "inf"],
+        vec!["serve", "--timeout", "nan"],
+        vec!["serve", "--timeout=1e308"],
+        vec!["serve", "--timeout=-5"],
+        vec!["wake", "--timeout", "inf"],
+        vec!["send", "--timeout", "nan", "hi"],
+        vec!["activity", "--interval", "inf"],
+        vec!["login", "--timeout", "nan"],
+        vec!["push-cwd", "--max-mb", "inf"],
+        vec!["push-cwd", "--max-mb", "-1"],
+    ] {
+        let out = mused_cmd(&tmp).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert_no_ansi(&stderr);
+    }
+}
+
+#[test]
+fn cli_transfer_secret_guard_and_local_validation_precede_auth() {
+    // Regression (2026-12-28 sweep): the CLI had no secret-path guard
+    // on upload/send/download (MCP did), and a missing local file
+    // surfaced as an auth error instead of a local validation error.
+    let tmp = TempDir::new().unwrap();
+    let secret = tmp.path().join(".env");
+    fs::write(&secret, "DUMMY=1\n").unwrap();
+    let secret_arg = secret.to_str().unwrap().to_string();
+
+    for args in [
+        vec!["upload", secret_arg.as_str()],
+        vec!["send", "--file", secret_arg.as_str(), "hi"],
+        vec!["send", "--image", secret_arg.as_str(), "hi"],
+        vec!["download", "workspace/report.txt", secret_arg.as_str()],
+        vec!["download", "workspace/.env"],
+    ] {
+        let out = mused_cmd(&tmp).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("secret path"), "{args:?}: {stderr}");
+    }
+
+    // Missing local file: validation error (1), not auth error (2).
+    let missing = tmp.path().join("nope.bin");
+    let missing_arg = missing.to_str().unwrap().to_string();
+    for args in [
+        vec!["upload", missing_arg.as_str()],
+        vec!["send", "--file", missing_arg.as_str(), "hi"],
+    ] {
+        let out = mused_cmd(&tmp).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("does not exist"), "{args:?}: {stderr}");
+    }
 }

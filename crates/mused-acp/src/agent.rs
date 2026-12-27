@@ -2974,6 +2974,26 @@ impl MuseACPAgent {
         params: SessionPromptParams,
         mode: PromptQueueMode,
     ) -> Result<SessionPromptResult, JsonRpcError> {
+        // An empty/blank prompt must not burn an upstream turn (or
+        // attach a ghost session): reject before any state changes.
+        // Non-text blocks (image/audio/resource) count as content.
+        let has_content =
+            params
+                .prompt
+                .iter()
+                .any(|block| match block.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => block
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.trim().is_empty()),
+                    Some(_) => true,
+                    None => false,
+                });
+        if !has_content {
+            return Err(JsonRpcError::invalid_params(
+                "prompt must contain a non-empty text block or a media/resource block",
+            ));
+        }
         let session_id = params.session_id.clone();
 
         // Ensure session is attached.

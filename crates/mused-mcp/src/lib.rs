@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use mused_core::{MuseClient, MusedError};
 
-pub use http::{build_http_router, is_loopback_host, validate_http_binding};
+pub use http::{
+    build_http_router, is_loopback_host, validate_http_binding, validate_http_binding_for,
+};
 pub use openai::{serve_openai, ServeConfig};
 pub use protocol::{handle_jsonrpc_str, handle_jsonrpc_value, McpToolDefinition};
 pub use stdio::{serve_stdio, serve_stdio_io};

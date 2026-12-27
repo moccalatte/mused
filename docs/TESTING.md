@@ -1,7 +1,7 @@
 # Testing evidence
 
 What has actually been exercised live, and what has not. Automated
-tests: `cargo test --workspace` (419 tests), plus `cargo fmt --check`
+tests: `cargo test --workspace` (425 tests), plus `cargo fmt --check`
 and `cargo clippy --workspace --all-targets -- -D warnings`, all green
 on Linux.
 
@@ -41,6 +41,8 @@ protocol is unversioned and can change without notice.
 | OpenAI-compatible endpoint (`mused serve`) | Live on loopback with bearer auth: unauthenticated 401, `/v1/models` lists `muse`/`muse-side`/`muse-main`/`muse-ephemeral`, side-chat turn 13.3 s exact reply, incremental follow-up recalled the code in 5.1 s (only the new message sent), SSE streaming chunks + `[DONE]`, client-tool emulation with one repair turn when `tool_choice=required` is ignored. Ephemeral = fresh thread per request (account long-term memory is shared across threads, so it is not amnesia). Streaming delivers content at turn end, not token-by-token. |
 | `mused serve` exhaustive QA (2026-12-28) | Mock-backend matrix in `crates/mused-mcp/src/openai.rs` (22 tests, real HTTP on loopback): models list/get/alias/case/404, bearer + `x-api-key` + Origin/Host rebinding guards, OpenAI-shaped 400/404/405/413 errors with `param`, stream chunk order + `include_usage` + validation-as-HTTP-status, side incremental/cache-retry/divergent-branch, parallel conversations not crossing, ephemeral create+delete (incl. on error/timeout), main serialized, state persistence across restart at `0600`, tools auto/parallel/required+repair/forced/none/legacy `functions`, tool-result naming by `tool_call_id`, schema-change preamble resend, content parts + `data:` image upload + http-image placeholder, sampling params accepted-and-ignored, `response_format` json fence-strip, reply media embed-or-name with no `sandbox://`/host-path leak, pending-approval surfacing, sanitized upstream errors, disconnect-mid-stream cache recovery, non-loopback-without-token refusal, port-conflict error, `conversation_id` traversal hashed. Fresh binary on an alt port: 18/18 protocol checks. Live via the OpenAI Python SDK (3.76.1) against the deployed endpoint: models, wrong-token 401, ephemeral exact reply 20.5 s, stream + usage 5.8 s, side code recall across turns, required tool call + tool-result follow-up; curl authed 200 / unauthed 401; token absent from the service log. Live image request on the pre-QA binary returned text only (media resources were dropped) — the download-and-embed fix is mock-proven and needs a live retest after deploy. Gateway (9Router/Pi) re-check also belongs after deploy. |
 
+| Overnight sweep fase A+B (2026-12-28) | ACP/MCP/CLI/classifier/resilience sweep against the debug binary with isolated dummy accounts plus mock-backend tests. Fixed and regression-tested: cross-field approval smuggling (benign headline hiding a delete command / webhook URL / send tool — was green/yellow, now worst-field wins on every gate), secret-denylist gaps (`.htpasswd`, `.vault-token`, service-account keys, `.azure/`, …), `rsync`/`scp` ProxyCommand transports (red), `git apply`/`am` (prompt), an MCP `timeout: 1e308` argument that killed the server process, CLI float flags panicking on `inf` / silently accepting `nan`, CLI transfers lacking the secret-path guard, and empty ACP prompts burning an upstream turn. Pi (coding agent) through a local gateway to `mused serve`: request captured at a local sink is small (5.5 KB: 2.4 KB system, 4 tools, streaming with usage), history matching is sound within a session, and a live tiny prompt through the gateway answered exactly in 4.7 s — the earlier 240 s timeouts were a long/approval-stalled upstream turn outliving the client/gateway timeout (server default 600 s), with the retry queueing behind the still-running turn; README documents the timeout alignment. A non-streaming gateway appending `data: [DONE]` to a JSON body is a gateway-side bug, not mused's (direct non-streaming returns clean JSON). |
+
 ## Proven impossible / blocked (with evidence)
 
 - **Video generation** on the test account: the service replied
@@ -64,3 +66,10 @@ protocol is unversioned and can change without notice.
 - Session-less send on accounts with more than 100 active threads: by
   design it fails closed (`still_running`, no guessed session) rather
   than risk resolving the wrong thread; name the session instead.
+- ACP `session/load`/`session/resume` for an unknown session id
+  attaches a local session by that id (history replay is best-effort)
+  instead of erroring, so a client can reattach after a restart
+  without mused knowing the thread; the id only proves itself on the
+  first prompt. Ghost ids therefore appear in `session/list` until
+  deleted. Approval prompts have no server-side timeout: they wait
+  for the client to answer, cancel, or disconnect.

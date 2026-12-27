@@ -408,7 +408,7 @@ fn harness(
 async fn deliver_binary_via_parts_to_windows_workspace() {
     let bytes: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
     let h = harness(
-        r"C:\Users\takea\quick-chats\abc",
+        r"C:\Users\user\quick-chats\abc",
         true,
         true,
         "allow_once",
@@ -423,7 +423,7 @@ async fn deliver_binary_via_parts_to_windows_workspace() {
             .expect("delivered");
 
     // <remote_cwd>/mused-media/photo-<hash8>.png, forward slashes.
-    let prefix = "C:/Users/takea/quick-chats/abc/mused-media/photo-";
+    let prefix = "C:/Users/user/quick-chats/abc/mused-media/photo-";
     assert!(dest.starts_with(prefix), "{dest}");
     assert!(dest.ends_with(".png"), "{dest}");
     let hash8 = &dest[prefix.len()..dest.len() - 4];
@@ -452,7 +452,7 @@ async fn deliver_binary_via_parts_to_windows_workspace() {
     assert_eq!(creates[0].command, "powershell");
     assert_eq!(
         creates[0].cwd.as_deref(),
-        Some("C:/Users/takea/quick-chats/abc")
+        Some("C:/Users/user/quick-chats/abc")
     );
     let script = creates[0].args.last().unwrap();
     assert!(script.contains("FromBase64String"), "{script}");
@@ -472,7 +472,7 @@ async fn deliver_binary_via_parts_to_windows_workspace() {
 #[tokio::test]
 async fn deliver_rejects_traversal_secret_and_reserved_names() {
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         true,
         "allow_once",
@@ -514,7 +514,7 @@ async fn deliver_rejects_traversal_secret_and_reserved_names() {
 #[tokio::test]
 async fn deliver_permission_denied_falls_back_without_writing() {
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         true,
         "reject_once",
@@ -534,7 +534,7 @@ async fn deliver_permission_denied_falls_back_without_writing() {
 #[tokio::test]
 async fn deliver_fs_only_binary_is_none_but_text_writes_directly() {
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         false,
         "allow_once",
@@ -573,7 +573,7 @@ async fn deliver_fs_only_binary_is_none_but_text_writes_directly() {
 async fn deliver_terminal_only_echoes_base64_chunks_posix() {
     let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 17 % 241) as u8).collect();
     let h = harness(
-        "/home/takea/project",
+        "/home/user/project",
         false,
         true,
         "allow_once",
@@ -586,7 +586,7 @@ async fn deliver_terminal_only_echoes_base64_chunks_posix() {
             .unwrap()
             .expect("echo route delivers");
     assert!(
-        dest.starts_with("/home/takea/project/mused-media/clip-"),
+        dest.starts_with("/home/user/project/mused-media/clip-"),
         "{dest}"
     );
     assert!(h.client_fs.writes.lock().await.is_empty());
@@ -613,7 +613,7 @@ async fn deliver_terminal_only_echoes_base64_chunks_posix() {
 #[tokio::test]
 async fn deliver_decode_failure_cleans_up_parts_and_returns_none() {
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         true,
         "allow_once",
@@ -640,7 +640,7 @@ async fn media_delivery_blocks_link_client_file_without_preview() {
     let bytes = png_bytes(64, 48);
     fs::write(&path, &bytes).unwrap();
     let h = harness(
-        r"C:\Users\takea\quick-chats\abc",
+        r"C:\Users\user\quick-chats\abc",
         true,
         true,
         "allow_once",
@@ -666,13 +666,13 @@ async fn media_delivery_blocks_link_client_file_without_preview() {
     assert_eq!(blocks[0].size, Some(bytes.len() as u64));
     let uri = blocks[0].uri.as_deref().unwrap();
     assert!(
-        uri.starts_with("file:///C:/Users/takea/quick-chats/abc/mused-media/solar%20panel-"),
+        uri.starts_with("file:///C:/Users/user/quick-chats/abc/mused-media/solar%20panel-"),
         "{uri}"
     );
     assert!(uri.ends_with(".png"), "{uri}");
     assert_eq!(blocks[1].block_type, "text");
     assert!(
-        blocks[1].text.contains("File penuh: C:/Users/takea/"),
+        blocks[1].text.contains("File penuh: C:/Users/user/"),
         "{}",
         blocks[1].text
     );
@@ -690,7 +690,7 @@ async fn media_delivery_blocks_remote_failure_keeps_preview_and_explains() {
     fs::write(&path, png_bytes(64, 48)).unwrap();
     // fs write but no terminal: binary cannot travel.
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         false,
         "allow_once",
@@ -748,7 +748,7 @@ async fn attachment_delivery_links_client_copy() {
     let bytes = png_bytes(64, 48);
     fs::write(&path, &bytes).unwrap();
     let h = harness(
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         true,
         true,
         "allow_once",
@@ -777,7 +777,7 @@ async fn attachment_delivery_links_client_copy() {
         blocks[0]
             .uri
             .as_deref()
-            .is_some_and(|u| u.starts_with("file:///C:/Users/takea/project/mused-media/chart-")),
+            .is_some_and(|u| u.starts_with("file:///C:/Users/user/project/mused-media/chart-")),
         "{:?}",
         blocks[0].uri
     );
@@ -790,8 +790,8 @@ fn client_file_uri_windows_and_posix() {
         "file:///C:/Users/a%20b/quick%20chats/x%20%231.png"
     );
     assert_eq!(
-        client_file_uri(r"C:\Users\takea\project\mused-media\photo-abcd1234.png"),
-        "file:///C:/Users/takea/project/mused-media/photo-abcd1234.png"
+        client_file_uri(r"C:\Users\user\project\mused-media\photo-abcd1234.png"),
+        "file:///C:/Users/user/project/mused-media/photo-abcd1234.png"
     );
     assert_eq!(
         client_file_uri("/home/a b/x.png"),
@@ -1454,7 +1454,7 @@ async fn run_snapshot_turn(
 
 fn remote_harness(payload_len: usize) -> Harness {
     harness(
-        r"C:\Users\takea\quick-chats\abc",
+        r"C:\Users\user\quick-chats\abc",
         true,
         true,
         "allow_once",
@@ -1564,12 +1564,12 @@ async fn snapshot_diff_delivers_unreferenced_new_and_changed_files() {
     assert_eq!(video_link.size, Some(6300));
     let uri = video_link.uri.as_deref().unwrap();
     assert!(
-        uri.starts_with("file:///C:/Users/takea/quick-chats/abc/mused-media/vid-hijau-r3-")
+        uri.starts_with("file:///C:/Users/user/quick-chats/abc/mused-media/vid-hijau-r3-")
             && uri.ends_with(".mp4"),
         "{uri}"
     );
     assert!(
-        text_of(&blocks).contains("File penuh: C:/Users/takea/quick-chats/abc/mused-media/"),
+        text_of(&blocks).contains("File penuh: C:/Users/user/quick-chats/abc/mused-media/"),
         "{}",
         text_of(&blocks)
     );

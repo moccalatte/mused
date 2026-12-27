@@ -530,8 +530,10 @@ pub fn smart_approve_enabled_from(env_map: Option<&EnvMap>) -> bool {
 /// (and the other SSH key types), `*cookie*`, `auth.json*`, `credentials*`,
 /// `token.json`-style token/secret files, `.netrc`, `.npmrc`, `.pypirc`,
 /// `.pgpass`, `.bash_history`, `.zsh_history`, `authorized_keys`, `shadow`,
-/// the GitHub CLI `hosts.yml` under `.config/gh`, and any path with a
-/// `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `secrets`, or `credentials`
+/// `.htpasswd`, `.vault-token`, `.my.cnf`, `*.ppk`/`*.p8`/`*.keytab`,
+/// service-account key files, the GitHub CLI `hosts.yml` under
+/// `.config/gh`, and any path with a `.ssh`, `.aws`, `.gnupg`, `.kube`,
+/// `.docker`, `.azure`, `.password-store`, `secrets`, or `credentials`
 /// component. Windows trailing dots/spaces and NTFS alternate-data-stream
 /// suffixes (`::$DATA`) are normalised away before matching, so
 /// `.env.` and `.env::$DATA` are still recognised.
@@ -581,6 +583,8 @@ fn is_secret_path_str(raw: &str) -> bool {
                 | ".gnupg"
                 | ".kube"
                 | ".docker"
+                | ".azure"
+                | ".password-store"
                 | "secrets"
                 | "secret"
                 | ".secrets"
@@ -620,9 +624,25 @@ fn is_secret_path_str(raw: &str) -> bool {
     {
         return true;
     }
-    if [".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".jks"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
+    if [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".kdbx",
+        ".kdb",
+        ".keystore",
+        ".jks",
+        // PuTTY private keys, Apple auth keys, Kerberos keytabs,
+        // GNOME keyrings, and OpenVPN profiles (often embed keys).
+        ".ppk",
+        ".p8",
+        ".keytab",
+        ".keyring",
+        ".ovpn",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
     {
         return true;
     }
@@ -685,6 +705,10 @@ fn is_secret_path_str(raw: &str) -> bool {
         || name.starts_with("credentials")
         || name.contains("-credentials")
         || name.contains("_credentials")
+        // Cloud service-account key files (`service-account.json`,
+        // `my-service-account-key.json`, `service_account.json`).
+        || name.contains("service-account")
+        || name.contains("service_account")
         || matches!(
             name,
             ".netrc"
@@ -697,6 +721,20 @@ fn is_secret_path_str(raw: &str) -> bool {
                 | "authorized_keys"
                 | "shadow"
                 | "environ"
+                // Named credential stores without a secret-looking
+                // extension: HTTP basic-auth hashes, Vault tokens,
+                // MySQL/S3/Boto config with embedded passwords,
+                // Terraform CLI credentials, Mongo/Redis CLI auth,
+                // and crypto wallet files.
+                | ".htpasswd"
+                | ".vault-token"
+                | ".my.cnf"
+                | ".s3cfg"
+                | ".boto"
+                | ".terraformrc"
+                | ".mongorc.js"
+                | ".rediscli_auth"
+                | "wallet.dat"
         )
     {
         return true;
@@ -805,7 +843,7 @@ pub fn classify(info: &ApprovalInfo) -> Assessment {
         }
     }
 
-    match info.action {
+    let mut assessment = match info.action {
         ApprovalAction::Exec => classify_exec(info),
         ApprovalAction::Egress => classify_egress(info),
         ApprovalAction::McpTool => classify_mcp_tool(info),
@@ -829,7 +867,94 @@ pub fn classify(info: &ApprovalInfo) -> Assessment {
             }
         }
         ApprovalAction::Other => classify_other(info),
+    };
+
+    // Cross-field worst-of: a benign headline action must not hide a
+    // dangerous signal in another structured field. A "read" carrying
+    // `command: rm -rf ...`, a "write" carrying a webhook URL, an
+    // `ls` exec carrying a `send_message` tool name, and a desktop
+    // screenshot carrying a delete command are all judged by the
+    // worst field, exactly as MCP-tool and egress requests already
+    // were. (Found by the 2026-12-28 overnight sweep: every one of
+    // these classified green/yellow before this block.)
+    let mut worst_of = |candidate: Assessment| {
+        if candidate.tier.rank() > assessment.tier.rank() {
+            assessment = candidate;
+        }
+    };
+    if info.action != ApprovalAction::Exec {
+        if let Some(command) = info.command.as_deref() {
+            if !command.trim().is_empty() {
+                worst_of(classify_exec_command(command));
+            }
+        }
     }
+    if info.action != ApprovalAction::Egress && info.url.is_some() {
+        // Judge the destination on its own: the headline description
+        // (a patch diff legitimately contains "delete") and tool name
+        // (checked separately below) must not turn an ordinary GET
+        // red, and a benign title must not soften a webhook POST.
+        let mut egress_info = info.clone();
+        egress_info.description = "egress request".to_string();
+        egress_info.tool_name = None;
+        egress_info.command = None;
+        worst_of(classify_egress(&egress_info));
+    }
+    if let Some(tool) = info.tool_name.as_deref() {
+        if !tool.trim().is_empty()
+            && classify_by_name(tool, "tool").tier == Tier::Red
+            && !matches!(
+                info.action,
+                ApprovalAction::McpTool | ApprovalAction::Egress
+            )
+        {
+            worst_of(Assessment::new(
+                Tier::Red,
+                "tool name implies deletion, sending, payment, or credentials",
+            ));
+        }
+        // A write-shaped tool aimed at security-sensitive configuration
+        // (`.git/hooks/*`, `~/.bashrc`, `/etc/*`) is red whatever the
+        // headline action claims; `write_file` to a git hook is code
+        // execution on the next commit. Read-shaped tools keep the
+        // read verdict (secret paths already returned red above).
+        if matches!(info.action, ApprovalAction::McpTool | ApprovalAction::Other) {
+            if let Some(path) = info.path.as_deref() {
+                let tokens = word_tokens(tool);
+                let write_shaped = has_token(
+                    &tokens,
+                    &[
+                        "write", "edit", "create", "update", "delete", "remove", "move", "rename",
+                        "upload", "sync", "install", "set", "add", "apply", "patch",
+                    ],
+                );
+                if write_shaped && is_sensitive_write_path(path) {
+                    worst_of(Assessment::new(
+                        Tier::Red,
+                        "writing security-sensitive configuration is never auto-approved",
+                    ));
+                }
+            }
+        }
+    }
+    // A red description wins for the actions that did not already
+    // check it. Exec is exempt (the command text itself is judged;
+    // a commit message mentioning "send email" is not a send) and
+    // Patch is exempt (diff text contains delete/send words).
+    if matches!(
+        info.action,
+        ApprovalAction::Move
+            | ApprovalAction::WorkspaceSync
+            | ApprovalAction::Desktop
+            | ApprovalAction::Other
+    ) && description_is_red(&info.description)
+    {
+        worst_of(Assessment::new(
+            Tier::Red,
+            "description implies sending, deletion, payment, or credentials",
+        ));
+    }
+    assessment
 }
 
 /// Whether free-text description implies sending/deletion/payment/
@@ -2857,6 +2982,11 @@ fn is_dangerous_env_name(name: &str) -> bool {
         || upper.starts_with("PYTHON")
         || upper.starts_with("NODE_")
         || upper.starts_with("RUSTC")
+        // Cargo build hooks: `CARGO_BUILD_RUSTC_WRAPPER`,
+        // `CARGO_TARGET_<triple>_RUNNER`, encoded rustflags.
+        || upper.contains("RUSTC_WRAPPER")
+        || (upper.starts_with("CARGO_") && upper.ends_with("_RUNNER"))
+        || upper == "CARGO_ENCODED_RUSTFLAGS"
         || upper.ends_with("_OPTS")
         || upper.ends_with("ADDOPTS")
         || upper.ends_with("_OPTIONS")
@@ -4610,6 +4740,71 @@ fn classify_segment_inner(words: &[(String, bool)], piped_into: bool, depth: u8)
 /// (`scp -P 2222`, `rsync -e ssh --exclude pattern`) are not
 /// positionals. `rsync --delete`/`--remove-source-files` stays red.
 fn classify_remote_copy(cmd: &str, args: &[String], quoted: &[bool]) -> Assessment {
+    // A ProxyCommand option executes an arbitrary local command as the
+    // transport (`rsync -e 'ssh -o ProxyCommand=id'`, `scp -o
+    // ProxyCommand=id`): red, however benign the copy itself looks.
+    // Shell metacharacters in the rsync remote-shell value execute
+    // likewise. `--rsync-path` names a command run on the remote host
+    // and `scp -S` a local program: neither is positively a plain
+    // copy, so both prompt (Unknown).
+    for (idx, arg) in args.iter().enumerate() {
+        let lower = arg.to_ascii_lowercase();
+        let value = args.get(idx + 1).map(|v| v.to_ascii_lowercase());
+        if lower.contains("proxycommand")
+            || value.as_deref().is_some_and(|v| v.contains("proxycommand"))
+                && matches!(arg.as_str(), "-e" | "--rsh" | "-o")
+        {
+            return Assessment::new(
+                Tier::Red,
+                "ProxyCommand transport executes an arbitrary local command",
+            );
+        }
+        if cmd == "rsync" {
+            // Separate (`-e 'ssh; id'`), attached (`-essh;id`), and
+            // equals (`--rsh='ssh; id'`) spellings of the remote shell.
+            let rsh_value = if matches!(arg.as_str(), "-e" | "--rsh") {
+                value.as_deref()
+            } else if let Some(v) = lower.strip_prefix("--rsh=") {
+                Some(v)
+            } else if arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 2
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && arg.contains('e')
+            {
+                // Short-flag cluster: `-ave 'ssh; id'` (value is the
+                // next word) or `-avessh;id` (value follows the `e`).
+                let after_e = &lower[lower.find('e').unwrap() + 1..];
+                if after_e.is_empty() {
+                    value.as_deref()
+                } else {
+                    Some(after_e)
+                }
+            } else {
+                None
+            };
+            if let Some(v) = rsh_value {
+                if v.contains([';', '|', '&', '`']) || v.contains("$(") {
+                    return Assessment::new(
+                        Tier::Red,
+                        "rsync remote-shell value contains shell command syntax",
+                    );
+                }
+            }
+        }
+        if cmd == "rsync" && (arg == "--rsync-path" || lower.starts_with("--rsync-path=")) {
+            return Assessment::new(
+                Tier::Unknown,
+                "rsync --rsync-path runs a named command on the remote host",
+            );
+        }
+        if cmd == "scp" && (arg == "-S" || (arg.starts_with("-S") && arg.len() > 2)) {
+            return Assessment::new(
+                Tier::Unknown,
+                "scp -S runs a named local program as the transport",
+            );
+        }
+    }
     if cmd == "rsync"
         && args.iter().any(|a| {
             a == "--delete"
@@ -8013,12 +8208,28 @@ fn classify_git(args: &[String], quoted: &[bool]) -> Assessment {
                 Assessment::new(Tier::Yellow, "git push (non-force) to a remote")
             }
         }
-        "merge" | "rebase" | "cherry-pick" | "revert" | "mv" | "apply" | "am" | "notes"
-        | "replace" | "bisect" | "archive" | "bundle" | "format-patch" => {
+        "merge" | "rebase" | "cherry-pick" | "revert" | "mv" | "notes" | "replace" | "bisect"
+        | "archive" | "bundle" | "format-patch" => {
             if secret_pathspec {
                 Assessment::new(Tier::Red, "command references a credential/secret file")
             } else {
                 Assessment::new(Tier::Yellow, format!("git {sub} modifies the repository"))
+            }
+        }
+        "apply" | "am" => {
+            // Applying a patch can delete/overwrite working-tree files
+            // exactly like a Patch-action delete (red there); the patch
+            // body is not in the command text, so this prompts unless
+            // it is a recognised dry-run/inspection spelling.
+            if secret_pathspec {
+                Assessment::new(Tier::Red, "command references a credential/secret file")
+            } else if has(&["--check", "--stat", "--numstat", "--summary"]) {
+                Assessment::new(Tier::Yellow, format!("git {sub} dry-run/inspection"))
+            } else {
+                Assessment::new(
+                    Tier::Unknown,
+                    format!("git {sub} applies a patch whose contents are not visible here"),
+                )
             }
         }
         "checkout" | "switch" => {

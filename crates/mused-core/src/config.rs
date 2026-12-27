@@ -604,8 +604,12 @@ pub fn env_int(name: &str, default: i64, env: Option<&EnvMap>) -> i64 {
 }
 
 /// Parse a float environment variable, falling back to `default` on error.
+/// Non-finite values (`inf`, `NaN`) count as errors: callers feed the
+/// result into `Duration::from_secs_f64` / byte-size math, where an
+/// infinite timeout panics the process at startup.
 pub fn env_float(name: &str, default: f64, env: Option<&EnvMap>) -> f64 {
     get_env(env, name)
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(default)
 }

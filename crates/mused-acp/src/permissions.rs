@@ -1732,11 +1732,16 @@ impl PermissionGate {
         // A patch request carries its files as candidates, not patch text:
         // classify the base verdict against the first candidate so the
         // "no file headers" unknown does not mask per-file verdicts.
-        worst_info.path = if req.action == PermissionAction::PatchApply {
+        // Signal-variant verdicts below keep this path for patches:
+        // a patch classified with no path at all is Unknown ("no file
+        // headers"), which would mask the per-file verdicts and turn
+        // every yellow rename into a prompt.
+        let signal_path = if req.action == PermissionAction::PatchApply {
             candidates.first().cloned()
         } else {
             None
         };
+        worst_info.path = signal_path.clone();
         let mut worst = approval::classify(&worst_info);
         let consider =
             |info: ApprovalInfo, worst: &mut Assessment, worst_info: &mut ApprovalInfo| {
@@ -1755,22 +1760,23 @@ impl PermissionGate {
             consider(info, &mut worst, &mut worst_info);
         }
 
-        // Recursive egress/MCP signals: classify every collected
+        // Recursive signals for EVERY action: classify every collected
         // method x url/domain combination plus each nested
         // tool/command/description and each generic argument value
         // (`address`/`code`/`input`/`body`/`payload`/`args`/`arguments`),
         // worst tier wins. A benign top-level
         // `domain` (or GET) must not hide a nested
         // `details: {method: POST, url: .../sendMessage}` — that payload
-        // is red, not a green GET. Caps bound the combinations, and
-        // exceeding a cap has already set `truncated` above, flooring
-        // the tier at unknown instead of silently dropping the tail.
-        if worst.tier != Tier::Red
-            && matches!(
-                req.action,
-                PermissionAction::MuseEgress | PermissionAction::McpTool
-            )
-        {
+        // is red, not a green GET. The same smuggling worked through
+        // the other gates before the 2026-12-28 sweep: a local-exec
+        // `commands: ["ls", "rm -rf ..."]`, a local-edit carrying a
+        // nested delete command, and a workspace-sync carrying a
+        // webhook URL all classified by their benign headline only,
+        // because this loop used to run for egress/MCP only. Caps
+        // bound the combinations, and exceeding a cap has already set
+        // `truncated` above, flooring the tier at unknown instead of
+        // silently dropping the tail.
+        if worst.tier != Tier::Red {
             let mut methods: Vec<Option<String>> = method_values
                 .into_iter()
                 .map(|m| Some(m.to_ascii_uppercase()))
@@ -1793,7 +1799,7 @@ impl PermissionGate {
                         break;
                     }
                     let mut info = base.clone();
-                    info.path = None;
+                    info.path = signal_path.clone();
                     info.method = method.clone();
                     info.url = url.clone();
                     consider(info, &mut worst, &mut worst_info);
@@ -1804,7 +1810,7 @@ impl PermissionGate {
                     break;
                 }
                 let mut info = base.clone();
-                info.path = None;
+                info.path = signal_path.clone();
                 info.tool_name = Some(tool);
                 consider(info, &mut worst, &mut worst_info);
             }
@@ -1813,7 +1819,7 @@ impl PermissionGate {
                     break;
                 }
                 let mut info = base.clone();
-                info.path = None;
+                info.path = signal_path.clone();
                 info.command = Some(command);
                 consider(info, &mut worst, &mut worst_info);
             }
@@ -1822,7 +1828,7 @@ impl PermissionGate {
                     break;
                 }
                 let mut info = base.clone();
-                info.path = None;
+                info.path = signal_path.clone();
                 info.description = format!("{} {}", base.description, truncate_chars(&text, 500));
                 consider(info, &mut worst, &mut worst_info);
             }
@@ -1845,7 +1851,7 @@ impl PermissionGate {
                             break;
                         }
                         let mut info = base.clone();
-                        info.path = None;
+                        info.path = signal_path.clone();
                         info.method = method.clone();
                         info.url = Some(url.clone());
                         consider(info, &mut worst, &mut worst_info);
@@ -1853,7 +1859,7 @@ impl PermissionGate {
                 }
                 if worst.tier != Tier::Red && looks_like_command(&value) {
                     let mut info = base.clone();
-                    info.path = None;
+                    info.path = signal_path.clone();
                     info.command = Some(value);
                     consider(info, &mut worst, &mut worst_info);
                 }

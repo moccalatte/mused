@@ -46,11 +46,32 @@ pub fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Refuse non-loopback HTTP/SSE bindings unless a non-empty Bearer token or explicit override is set.
+/// Refuse non-loopback HTTP/SSE bindings unless a non-empty bearer
+/// token or explicit override is set. MCP wording; see
+/// [`validate_http_binding_for`] for other services.
 pub fn validate_http_binding(
     host: &str,
     token: Option<&str>,
     allow_unauthenticated: bool,
+) -> Result<(), MusedError> {
+    validate_http_binding_for(
+        host,
+        token,
+        allow_unauthenticated,
+        "MCP HTTP/SSE server",
+        "MUSED_MCP_TOKEN",
+    )
+}
+
+/// [`validate_http_binding`] with the service name and token env var
+/// named in the refusal, so `mused serve` does not tell the operator
+/// to set the MCP token (2026-12-28 sweep).
+pub fn validate_http_binding_for(
+    host: &str,
+    token: Option<&str>,
+    allow_unauthenticated: bool,
+    service: &str,
+    token_env: &str,
 ) -> Result<(), MusedError> {
     if is_loopback_host(host) {
         return Ok(());
@@ -62,7 +83,7 @@ pub fn validate_http_binding(
         return Ok(());
     }
     Err(MusedError::Config(format!(
-        "Refusing to bind MCP HTTP/SSE server to non-loopback host {host:?} without authentication. Provide --token or set MUSED_MCP_TOKEN, bind to a loopback host (127.0.0.1, localhost, ::1), or pass --allow-unauthenticated to override."
+        "Refusing to bind {service} to non-loopback host {host:?} without authentication. Provide --token or set {token_env}, bind to a loopback host (127.0.0.1, localhost, ::1), or pass --allow-unauthenticated to override."
     )))
 }
 

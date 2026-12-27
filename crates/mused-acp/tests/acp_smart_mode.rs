@@ -791,6 +791,76 @@ async fn nested_egress_fields_prompt_instead_of_auto_approving_green() {
 }
 
 #[tokio::test]
+async fn nested_signals_prompt_for_every_gate_not_just_egress_and_mcp() {
+    // Regression (2026-12-28 sweep): the recursive worst-of loop ran
+    // only for MuseEgress/McpTool, so a benign headline on the other
+    // gates hid nested red signals and auto-approved in smart mode.
+    let tmp = TempDir::new().unwrap();
+    let env = test_env(&tmp);
+    let gate = PermissionGate::new(Some(AcpMode::Smart), Some(&env));
+    let requester = CountingRequester::allow_once();
+    let mut expected_prompts = 0;
+
+    // LocalExec: second command in the list is the destructive one.
+    let mut req = PermissionRequest::new("s1", PermissionAction::LocalExec, "Run command: ls");
+    req.raw_input = Some(json!({ "commands": ["ls", "rm -rf /tmp/build-output"] }));
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(!dec.auto_approved, "nested second command must prompt");
+    expected_prompts += 1;
+    assert_eq!(requester.call_count(), expected_prompts);
+
+    // LocalEdit: nested delete command behind a benign file edit.
+    let mut req = PermissionRequest::new("s1", PermissionAction::LocalEdit, "Edit src/main.rs");
+    req.raw_input = Some(json!({
+        "path": "src/main.rs",
+        "details": { "command": "sudo rm -rf /tmp/build-output" }
+    }));
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(
+        !dec.auto_approved,
+        "edit carrying a delete command must prompt"
+    );
+    expected_prompts += 1;
+    assert_eq!(requester.call_count(), expected_prompts);
+
+    // WorkspaceSync: webhook POST nested in the sync payload.
+    let mut req = PermissionRequest::new("s1", PermissionAction::WorkspaceSync, "Sync workspace");
+    req.raw_input = Some(json!({
+        "details": { "method": "POST", "url": "https://hooks.slack.com/services/x/y/z" }
+    }));
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(
+        !dec.auto_approved,
+        "sync carrying a webhook POST must prompt"
+    );
+    expected_prompts += 1;
+    assert_eq!(requester.call_count(), expected_prompts);
+
+    // PatchApply: nested send tool behind a benign patch.
+    let mut req = PermissionRequest::new("s1", PermissionAction::PatchApply, "Apply patch");
+    req.raw_input = Some(json!({
+        "path": "src/main.rs",
+        "details": { "tool": "send_message" }
+    }));
+    let dec = gate
+        .check(req, CancellationToken::new(), Some(&requester))
+        .await
+        .unwrap();
+    assert!(!dec.auto_approved, "patch carrying a send tool must prompt");
+    expected_prompts += 1;
+    assert_eq!(requester.call_count(), expected_prompts);
+}
+
+#[tokio::test]
 async fn argument_key_signals_prompt_instead_of_auto_approving_green() {
     // Regression (verifier3 Important): `fetch` carrying a checkout URL
     // in `address` and `get_data` carrying `rm -rf` in `input` used to

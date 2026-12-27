@@ -47,7 +47,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::http::{
-    is_loopback_host, is_loopback_host_header, is_loopback_origin, validate_http_binding,
+    is_loopback_host, is_loopback_host_header, is_loopback_origin, validate_http_binding_for,
 };
 use crate::tools::ApprovalWatcher;
 
@@ -1671,7 +1671,13 @@ pub async fn serve_openai(config: ServeConfig, client: Arc<MuseClient>) -> Resul
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
-    validate_http_binding(&config.host, token.as_deref(), config.allow_unauthenticated)?;
+    validate_http_binding_for(
+        &config.host,
+        token.as_deref(),
+        config.allow_unauthenticated,
+        "mused serve (OpenAI-compatible endpoint)",
+        "MUSED_SERVE_TOKEN",
+    )?;
     let state_file = config.state_dir.join("serve-conversations.json");
     let state = Arc::new(AppState {
         backend: Arc::new(ClientBackend { client }),

@@ -574,7 +574,7 @@ pub fn format_accounts_text(data: &Value) -> String {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    "logged in".to_string()
+                    "auth file present".to_string()
                 } else {
                     "no auth".to_string()
                 },

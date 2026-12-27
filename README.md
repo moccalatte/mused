@@ -180,6 +180,15 @@ Honest limits of the endpoint:
   surfaced in the reply (or in the 504 if the turn times out on
   them). A client disconnect mid-stream does not cancel the upstream
   turn; a side conversation caches its reply for an exact retry.
+- Turn latency is the upstream agent's, not a token stream: a long
+  turn (or one stalled on a red approval) produces no content until
+  it ends, however healthy the connection is. The server waits up to
+  `--timeout` seconds per turn (default 600); if your client or
+  gateway times out sooner (some default to 240-300 s), it will give
+  up first and a retry of the same conversation queues behind the
+  still-running turn. Either raise the client/gateway timeout above
+  the server's, or lower `mused serve --timeout` below it so the
+  endpoint answers with an honest 504 instead.
 - No CORS headers: browser-direct clients are not supported;
   server-side gateways and SDKs are the intended consumers.
 
@@ -224,7 +233,7 @@ Every command accepts `--json`. Run `mused <command> --help` for options.
 | `--account <name>` | Global flag: use that account for any command |
 | `doctor` / `usage` / `wake` | Health, quota, wake a sleeping VM |
 | `threads` / `send` / `history` | Threads, send prompts/files, read history |
-| `files` / `upload` / `download` | Move files between you and the Muse workspace |
+| `files` / `upload` / `download` | Move files between you and the Muse workspace (secret paths blocked unless `MUSED_ALLOW_SECRET_READ=1`) |
 | `memory` / `tasks` / `permissions` | Memory search, scheduled tasks, egress rules |
 | `browser <task_id>` | Live VM browser viewer, take/give back control |
 | `config` / `skills` / `push-cwd` | Model/effort, sync skills, sync a project |
@@ -245,7 +254,7 @@ Every command accepts `--json`. Run `mused <command> --help` for options.
 
 ## Status and limitations
 
-Tested: build + 356 automated tests, and live on Linux (2026-12-27):
+Tested: build + 425 automated tests, and live on Linux (2026-12-27):
 MCP delegation with a non-Muse supervisor, direct ACP prompts in the
 T3 Code and Troupe UIs, restart recovery, cancel mid-turn, red-tier
 prompts in `smart` and `full_auto`, approval-watcher auto-approve on a

@@ -20,8 +20,8 @@ use mused_cli::formatters::{
     format_usage_text, format_wake_text, render_ascii_progress_bar,
 };
 use mused_core::approval::{
-    classify, log_auto_approval, smart_approve_enabled, ApprovalAction, ApprovalInfo, Assessment,
-    Tier,
+    classify, is_secret_path, log_auto_approval, smart_approve_enabled, ApprovalAction,
+    ApprovalInfo, Assessment, Tier,
 };
 use mused_core::{
     account_name_from_env, discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes,
@@ -37,6 +37,77 @@ const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_AUTH: i32 = 2;
 const EXIT_VM_UNAVAILABLE: i32 = 5;
+
+/// Clap value parser for second-valued flags. Rejects non-finite
+/// (`inf`/`NaN`), negative, and absurd values at parse time:
+/// `serve --timeout inf` used to panic in `Duration::from_secs_f64`
+/// and `--timeout nan` silently became a 1-second timeout
+/// (2026-12-28 sweep).
+fn parse_seconds(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a number of seconds"))?;
+    if !value.is_finite() || !(0.0..=86_400.0).contains(&value) {
+        return Err(format!(
+            "'{raw}' is not a finite number of seconds between 0 and 86400"
+        ));
+    }
+    Ok(value)
+}
+
+/// Clap value parser for megabyte-valued flags (finite, positive).
+fn parse_max_mb(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a number of megabytes"))?;
+    if !value.is_finite() || value <= 0.0 || value > 1_000_000.0 {
+        return Err(format!(
+            "'{raw}' is not a finite number of megabytes between 0 and 1000000"
+        ));
+    }
+    Ok(value)
+}
+
+/// Secret-path guard for CLI file transfers, mirroring the MCP
+/// `LocalPathGuard`: `mused upload .env` / `send --file id_rsa` /
+/// `download x .env` must not move credential files unless the
+/// operator explicitly sets `MUSED_ALLOW_SECRET_READ=1`. A symlink
+/// with an innocent name pointing at a secret is blocked too.
+/// (The CLI had no guard at all before the 2026-12-28 sweep.)
+fn check_transfer_secret(path: &std::path::Path, label: &str) -> Result<(), MusedError> {
+    if std::env::var("MUSED_ALLOW_SECRET_READ").is_ok_and(|v| v.trim() == "1") {
+        return Ok(());
+    }
+    let canonical_secret = std::fs::canonicalize(path)
+        .map(|c| is_secret_path(&c))
+        .unwrap_or(false);
+    if is_secret_path(path) || canonical_secret {
+        return Err(MusedError::Validation(format!(
+            "{label} {} names a secret path (credentials/keys/env files are never transferred; set MUSED_ALLOW_SECRET_READ=1 to explicitly allow)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a local file the CLI is about to upload: secret guard
+/// first, then existence — both before any auth/network work, so a
+/// typo'd path or a secret file fails locally and honestly instead
+/// of surfacing as an auth error.
+fn check_local_upload_file(path: &std::path::Path, label: &str) -> Result<(), MusedError> {
+    check_transfer_secret(path, label)?;
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(MusedError::Validation(format!(
+            "{label} {} is not a regular file",
+            path.display()
+        ))),
+        Err(_) => Err(MusedError::Validation(format!(
+            "{label} {} does not exist",
+            path.display()
+        ))),
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -170,7 +241,7 @@ enum Commands {
         #[arg(long)]
         watch: bool,
         /// Refresh interval in seconds when --watch is enabled (min 2s, default 5s)
-        #[arg(long, default_value_t = 5.0)]
+        #[arg(long, default_value_t = 5.0, value_parser = parse_seconds)]
         interval: f64,
         /// Maximum number of recent chats to include (default: 8)
         #[arg(long, default_value_t = 8)]
@@ -183,7 +254,7 @@ enum Commands {
         #[arg(long)]
         no_wait: bool,
         /// Maximum seconds to wait for the VM to become ready (default: 60)
-        #[arg(long, default_value_t = 60.0)]
+        #[arg(long, default_value_t = 60.0, value_parser = parse_seconds)]
         timeout: f64,
     },
 
@@ -284,7 +355,7 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated: bool,
         /// Seconds to wait for one Muse turn (default: 600)
-        #[arg(long, default_value_t = 600.0)]
+        #[arg(long, default_value_t = 600.0, value_parser = parse_seconds)]
         timeout: f64,
     },
 
@@ -306,7 +377,7 @@ enum Commands {
         #[arg(short = 'i', long = "image")]
         images: Vec<PathBuf>,
         /// Seconds to wait for Muse reply (default: 120)
-        #[arg(long, default_value_t = 120.0)]
+        #[arg(long, default_value_t = 120.0, value_parser = parse_seconds)]
         timeout: f64,
         /// Return immediately without waiting for the reply
         #[arg(long)]
@@ -410,7 +481,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
         /// Override maximum total sync size in MB
-        #[arg(long)]
+        #[arg(long, value_parser = parse_max_mb)]
         max_mb: Option<f64>,
         /// List the files that would be uploaded without contacting Muse
         #[arg(long)]
@@ -439,7 +510,7 @@ struct LoginArgs {
     #[arg(long)]
     no_attach: bool,
     /// Browser sign-in timeout in seconds (default: 300)
-    #[arg(long, default_value_t = 300.0)]
+    #[arg(long, default_value_t = 300.0, value_parser = parse_seconds)]
     timeout: f64,
     /// Skip live verification against muse.ai/api/auth/check
     #[arg(long)]
@@ -1241,6 +1312,12 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     "Provide a message or at least one --file / --image.".into(),
                 ));
             }
+            for f in &files {
+                check_local_upload_file(f, "File")?;
+            }
+            for f in &images {
+                check_local_upload_file(f, "Image")?;
+            }
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let opts = SendOptions {
                 session_id,
@@ -1408,6 +1485,10 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             remote_path,
             no_overwrite,
         } => {
+            check_local_upload_file(&local_path, "Upload path")?;
+            if let Some(remote) = remote_path.as_deref() {
+                check_transfer_secret(std::path::Path::new(remote), "Remote path")?;
+            }
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let res = client
                 .upload(&local_path, remote_path.as_deref(), !no_overwrite)
@@ -1422,6 +1503,10 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             output,
         } => {
             let dest = output.or(dest_path);
+            check_transfer_secret(std::path::Path::new(&remote_path), "Remote path")?;
+            if let Some(d) = dest.as_deref() {
+                check_transfer_secret(d, "Destination path")?;
+            }
             let client = MuseClient::new(None, !no_wake, Duration::from_secs(60));
             let res = client.download(&remote_path, dest.as_deref(), None).await?;
             client.close().await;

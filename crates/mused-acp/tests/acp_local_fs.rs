@@ -1832,13 +1832,13 @@ async fn workspace_read_skill_supports_monorepo_walkup_and_confined_subfiles() {
 async fn remote_windows_workspace_routes_text_io_through_client_fs() {
     let client_fs = Arc::new(MockClientFs::new());
     client_fs.files.lock().await.insert(
-        "C:/Users/takea/project/notes.md".into(),
-        "from thinkpad\n".into(),
+        "C:/Users/user/project/notes.md".into(),
+        "from laptop\n".into(),
     );
     let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), None));
     let wfs = ConfinedWorkspaceFS::new_remote(
         "s1",
-        r"C:\Users\takea\project",
+        r"C:\Users\user\project",
         None,
         ClientFsCaps {
             read_text_file: true,
@@ -1852,10 +1852,10 @@ async fn remote_windows_workspace_routes_text_io_through_client_fs() {
     assert!(wfs.is_remote());
 
     let read_out = wfs.read_file("notes.md", None, None).await.unwrap();
-    assert!(read_out.starts_with("from thinkpad\n"), "{read_out}");
+    assert!(read_out.starts_with("from laptop\n"), "{read_out}");
     assert_eq!(
         client_fs.reads.lock().await[0],
-        "C:/Users/takea/project/notes.md"
+        "C:/Users/user/project/notes.md"
     );
 
     wfs.write_file(
@@ -1869,7 +1869,7 @@ async fn remote_windows_workspace_routes_text_io_through_client_fs() {
     .unwrap();
     assert_eq!(
         client_fs.writes.lock().await[0].0,
-        "C:/Users/takea/project/sub/new.md"
+        "C:/Users/user/project/sub/new.md"
     );
 
     // Confinement: traversal and other-drive paths are refused.
@@ -1903,10 +1903,10 @@ fn remote_workspace_rejects_roots_and_homes() {
     for bad in [
         r"C:\",
         r"C:\Users",
-        r"C:\Users\takea",
+        r"C:\Users\user",
         "/",
         "/home",
-        "/home/morph",
+        "/home/user",
     ] {
         assert!(
             ConfinedWorkspaceFS::new_remote(
