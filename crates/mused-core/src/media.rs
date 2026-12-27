@@ -22,13 +22,9 @@ pub const DEFAULT_MAX_AUTO_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 48 * 1024;
 pub const STREAM_CAPABILITIES: &[&str] = &["chat_cancel", "delta_stream"];
 
-pub const NO_WIDGET_INSTRUCTIONS: &str = "\
-[Plain-text choices]\n\
-This client cannot render Muse app widgets. Do NOT call `muse.create_options` \
-or embed `[[hatch_widget:...]]` tokens in this session. When you want to offer \
-choices or a follow-up action, present them as a numbered plain-text list at \
-the end of your reply (e.g. `1. ...` / `2. ...`) and let the user reply with \
-a number or the choice text.";
+pub const NO_WIDGET_INSTRUCTIONS: &str =
+    "[Choices] No widgets in this client: never call `muse.create_options`; \
+     offer choices as a numbered plain-text list.";
 
 const WIDGET_PREFIX: &str = "[[hatch_widget:";
 const FALLBACK_CHOICE_PROMPT: &str = "Reply with your choice in plain text.";

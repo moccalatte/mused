@@ -3514,8 +3514,8 @@ async fn resumed_session_deduplicates_preamble_and_delivers_missed_proactive_upd
         .collect();
     assert_eq!(stream_msgs.len(), 2);
     // Turn 1 had full preamble including ACP turn lifecycle rule.
-    assert!(stream_msgs[0].contains("[Session & Project Isolation Scope]"));
-    assert!(stream_msgs[0].contains("ACP turn lifecycle"));
+    assert!(stream_msgs[0].contains("[Session] cwd"));
+    assert!(stream_msgs[0].contains("Finish within the turn"));
     // Turn 2 after idle close + session/load must NOT re-send the 50KB preamble!
     assert_eq!(
         stream_msgs[1], "Mana?",
@@ -3886,15 +3886,13 @@ async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
         .and_then(|v| v.as_str())
         .expect("must send chat.stream message");
 
-    let idx_tool_rules = sent_msg
-        .find("[Local Tool Calling Protocol]")
-        .expect("missing tool_rules");
+    let idx_tool_rules = sent_msg.find("[Local tools]").expect("missing tool_rules");
     let idx_no_widget = sent_msg
         .find("Do NOT use interactive choice widgets")
         .or_else(|| sent_msg.find(mused_core::NO_WIDGET_INSTRUCTIONS))
         .expect("missing no_widget");
     let idx_isolation = sent_msg
-        .find("[Session & Project Isolation Scope]")
+        .find("[Session] cwd")
         .expect("missing session_isolation");
     let idx_mcp_tools = sent_msg
         .find("[Local MCP Tools]")
@@ -3909,6 +3907,13 @@ async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
         .find("[Custom Instructions]")
         .expect("missing custom_instructions");
 
+    // User prompt first: thread title/preview must be the user's words,
+    // scaffold only after the delimiter.
+    assert!(
+        sent_msg.starts_with("hello world\n\n---\n[mused session context]\n"),
+        "user prompt must lead the first message: {}",
+        &sent_msg[..sent_msg.len().min(200)]
+    );
     assert!(idx_tool_rules < idx_no_widget);
     assert!(idx_no_widget < idx_isolation);
     assert!(idx_isolation < idx_mcp_tools);
@@ -4154,15 +4159,15 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
         })
         .collect();
     assert_eq!(stream_msgs.len(), 2);
-    assert!(stream_msgs[1].contains("[Reloaded Session Context]"));
+    assert!(stream_msgs[1].contains("[mused reloaded context]"));
     assert!(stream_msgs[1].contains("Version 2 updated rules."));
     assert!(
-        !stream_msgs[1].contains("[Local Tool Calling Protocol]"),
+        !stream_msgs[1].contains("[Local tools]"),
         "unchanged static tool_rules must NOT be resent after /reload: {}",
         stream_msgs[1]
     );
     assert!(
-        !stream_msgs[1].contains("[Session & Project Isolation Scope]"),
+        !stream_msgs[1].contains("[Session] cwd"),
         "unchanged session_isolation must NOT be resent after /reload: {}",
         stream_msgs[1]
     );
@@ -4318,9 +4323,7 @@ async fn bridged_mcp_image_result_uploads_to_vm_and_forwards_server_instructions
         .collect();
     assert_eq!(stream_msgs.len(), 2, "expected 2 chat.stream rounds");
     assert!(
-        stream_msgs[0].contains(
-            "Server instructions:\nUse observe first, then screenshot for visual verification."
-        ),
+        stream_msgs[0].contains("Use observe first, then screenshot for visual verification."),
         "turn 1 preamble must forward MCP server instructions: {}",
         stream_msgs[0]
     );

@@ -35,6 +35,7 @@ protocol is unversioned and can change without notice.
 | Multi-account | Dummy second account: isolated `auth.json`, `accounts` listing, invalid names rejected, default logout left the other account untouched, main account still authenticated. |
 | Session-less send | `muse_send` without `session_id` resolves the destination thread and returns its real `session_id` with the completed reply. |
 | Remote (client-side) workspace | ACP client simulated over SSH with a Windows cwd (`C:\Users\...\project`) while mused ran on Linux: initialize 3.6 s, session in `smart` mode, `workspace.read_file`/`write_file` routed through client `fs/*` with Windows paths and the written content verified client-side. Text read/write/edit route this way; list/glob/grep/delete/move are refused with a clear error, and `run_command` requires the client terminal capability (`allowTerminal`) instead of running on the mused host. |
+| Compact first-message scaffold | The Turn-1 local-tools scaffold is visible in the Muse thread, so it now follows the user's prompt (thread title = user words) and is capped compact (~1.1 KB vs ~4.9 KB before). Live re-test over SSH ACP: greeting prompt led the sent message (1,295 bytes total incl. prompt, verified via `history`), client-fs read+write still worked, reply exact. Follow-ups carry no scaffold. |
 
 ## Proven impossible / blocked (with evidence)
 

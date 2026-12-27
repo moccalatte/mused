@@ -1545,7 +1545,7 @@ async fn tool_descriptors_and_read_only_classification_are_complete() {
     );
     assert!(instructions.contains("[Attached image: <path>]"));
     assert!(instructions.contains("desktop.wait_for"));
-    assert!(instructions.len() < 6_000, "{} chars", instructions.len());
+    assert!(instructions.len() < 700, "{} chars", instructions.len());
     assert!(instructions.find("desktop.observe") < instructions.find("desktop.screenshot"));
 
     assert_eq!(ATSPI_ROLE_NAMES.len(), 130);

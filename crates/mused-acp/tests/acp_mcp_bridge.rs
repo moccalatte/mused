@@ -292,15 +292,23 @@ async fn session_mcp_bridge_merges_workspace_tools_and_uses_client_neutral_mused
     let prompt_ctx = bridge.build_prompt_context().await;
     assert!(prompt_ctx.contains(TOOL_CALL_FENCE_TAG));
     assert!(prompt_ctx.contains("workspace.read_file"));
-    assert!(prompt_ctx.contains("workspace.delete_file"));
-    assert!(prompt_ctx.contains("workspace.move_file"));
-    assert!(prompt_ctx.contains("workspace.glob"));
-    assert!(prompt_ctx.contains("workspace.grep"));
-    assert!(prompt_ctx.contains("workspace.read_skill"));
-    assert!(prompt_ctx.contains("workspace.run_command"));
+    assert!(prompt_ctx.contains("delete_file("));
+    assert!(prompt_ctx.contains("move_file("));
+    assert!(prompt_ctx.contains("glob("));
+    assert!(prompt_ctx.contains("grep("));
+    assert!(prompt_ctx.contains("read_skill("));
+    assert!(prompt_ctx.contains("run_command("));
     assert!(
         !prompt_ctx.contains("t3-mcp-call"),
         "prompt context must be strictly client-neutral"
+    );
+    // Scaffold leak regression: rules + workspace catalog are visible in the
+    // user's Muse thread. Old format was ~2.6KB for these two blocks alone;
+    // cap the compact form well under a quarter of the old full scaffold.
+    assert!(
+        prompt_ctx.len() < 900,
+        "compact scaffold too large: {} bytes\n{prompt_ctx}",
+        prompt_ctx.len()
     );
 
     let res = bridge
@@ -560,10 +568,10 @@ async fn mcp_clients_capture_initialize_instructions_and_extract_image_media_blo
 
     let catalog = bridge.build_tools_catalog_only().await;
     assert!(
-        catalog.contains("Server instructions:\nAlways call observe before clicking coordinates."),
+        catalog.contains("Always call observe before clicking coordinates."),
         "catalog must include initialize instructions: {catalog}"
     );
-    assert!(catalog.contains("computer-use.screenshot"));
+    assert!(catalog.contains("`computer-use.*`: screenshot("));
 
     let res = bridge
         .call_tool(
@@ -687,12 +695,12 @@ async fn builtin_desktop_tools_catalog_mapping_validation_and_env_toggle() {
     assert_eq!(discovered[DESKTOP_SERVER_NAME].len(), 19);
     assert_eq!(mused_acp::desktop::DESKTOP_TOOL_NAMES.len(), 19);
     let catalog = bridge.build_tools_catalog_only().await;
-    assert!(catalog.contains("### Server `desktop`"));
-    assert!(catalog.contains("Server instructions:"));
-    assert!(catalog.contains("desktop.request_permissions"));
-    assert!(catalog.contains("desktop.screenshot"));
-    assert!(catalog.contains("\"left\"|\"right\"|\"middle\"=\"left\""));
-    assert!(catalog.contains("desktop.run_steps"));
+    assert!(catalog.contains("`desktop.*`:"));
+    assert!(catalog.contains("Desktop GUI only"));
+    assert!(catalog.contains("request_permissions("));
+    assert!(catalog.contains("screenshot("));
+    assert!(catalog.contains("click("));
+    assert!(catalog.contains("run_steps("));
     for tool in [
         "desktop.observe",
         "desktop.act",
@@ -1083,7 +1091,7 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
     );
     let catalog = default_bridge.build_tools_catalog_only().await;
     assert!(
-        catalog.contains("[Host Tool Priority]")
+        catalog.contains("[Tool priority]")
             && catalog.contains("preview_*")
             && catalog.contains("device_*")
             && catalog.contains("computer-use"),
@@ -1122,7 +1130,7 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
         "MUSED_DESKTOP_AUTO_YIELD=0 must keep built-in desktop active alongside external computer-use"
     );
     let forced_catalog = forced_bridge.build_tools_catalog_only().await;
-    assert!(forced_catalog.contains("[Host Tool Priority]"));
+    assert!(forced_catalog.contains("[Tool priority]"));
     forced_bridge.close().await;
 
     server.abort();

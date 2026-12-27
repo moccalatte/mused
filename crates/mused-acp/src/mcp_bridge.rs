@@ -2401,17 +2401,9 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
-fn format_compact_json_scalar(val: &Value) -> String {
-    match val {
-        Value::String(s) => format!("\"{s}\""),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Null => "null".to_string(),
-        _ => val.to_string(),
-    }
-}
-
-fn summarize_schema_params(schema: Option<&Value>) -> String {
+/// Compact parameter list for the visible scaffold: names only, `?` marks
+/// optional. Enum values + defaults stay (not inferable); plain types go.
+fn compact_schema_params(schema: Option<&Value>, builtin: bool) -> String {
     let Some(obj) = schema.and_then(|v| v.as_object()) else {
         return String::new();
     };
@@ -2423,35 +2415,51 @@ fn summarize_schema_params(schema: Option<&Value>) -> String {
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    let mut parts = Vec::new();
-    for (pname, pspec) in props {
-        let type_str = if let Some(arr) = pspec.get("enum").and_then(|v| v.as_array()) {
-            let shown: Vec<String> = arr.iter().take(6).map(format_compact_json_scalar).collect();
-            if arr.len() > 6 {
-                format!("{}|...", shown.join("|"))
+    let mut optional_shown = 0usize;
+    props
+        .iter()
+        .filter(|(pname, _)| {
+            if builtin && !required.contains(pname.as_str()) {
+                optional_shown += 1;
+                optional_shown <= 2
             } else {
-                shown.join("|")
+                true
             }
-        } else {
-            pspec
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("any")
-                .to_string()
-        };
-        let default_suffix = pspec
-            .get("default")
-            .filter(|v| v.is_string() || v.is_boolean() || v.is_number())
-            .map(|v| format!("={}", format_compact_json_scalar(v)))
-            .unwrap_or_default();
-        let mark = if required.contains(pname.as_str()) {
-            ""
-        } else {
-            "?"
-        };
-        parts.push(format!("{pname}{mark}: {type_str}{default_suffix}"));
-    }
-    parts.join(", ")
+        })
+        .map(|(pname, pspec)| {
+            let mut part = pname.clone();
+            if !required.contains(pname.as_str()) {
+                part.push('?');
+            }
+            if let Some(arr) = pspec.get("enum").and_then(|v| v.as_array()) {
+                let shown: Vec<String> = arr
+                    .iter()
+                    .take(6)
+                    .map(|v| match v {
+                        Value::String(s) => format!("\"{s}\""),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                part.push_str(&format!(": {}", shown.join("|")));
+                if arr.len() > 6 {
+                    part.push_str("|...");
+                }
+            }
+            if !builtin {
+                if let Some(d) = pspec.get("default") {
+                    if d.is_string() || d.is_boolean() || d.is_number() {
+                        let rendered = match d {
+                            Value::String(s) => format!("\"{s}\""),
+                            other => other.to_string(),
+                        };
+                        part.push_str(&format!("={rendered}"));
+                    }
+                }
+            }
+            part
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn env_explicitly_true(name: &str, env: Option<&EnvMap>) -> bool {
@@ -3193,23 +3201,19 @@ impl SessionMcpBridge {
         }
     }
 
-    /// Static local tool-calling protocol rules (placed first in Turn-1 preamble for prompt cache reuse).
+    /// Compact local tool-calling protocol rules for the Turn-1 scaffold.
+    /// Kept deliberately terse: this text is visible in the user's Muse
+    /// thread, so every byte is user-facing noise. The format example plus
+    /// the two failure modes that actually break the bridge (announcing a
+    /// call without the block; hiding the block in private thinking) are
+    /// all the model needs.
     pub fn static_tool_call_instructions() -> &'static str {
-        "[Local Tool Calling Protocol]\n\
-         Local tools are available in this session. To invoke a tool, emit a fenced \
-         `mused-tool-call` JSON block inside your SAME visible message and stop to wait for the result:\n\n\
+        "[Local tools] Call one by putting this block in your visible reply \
+         (never only in thinking), then stop. Never announce a call without it.\n\
          ```mused-tool-call\n\
-         {\"server\": \"<server>\", \"tool\": \"<tool>\", \"arguments\": {}}\n\
-         ```\n\n\
-         For built-in workspace tools you may also use the shorthand form:\n\n\
-         ```mused-tool-call\n\
-         {\"tool\": \"workspace.read_file\", \"arguments\": {\"path\": \"README.md\"}}\n\
-         ```\n\n\
-         CRITICAL RULES for calling local tools:\n\
-         - ALWAYS put a newline after ```mused-tool-call and before the closing ``` (never put the JSON on the same line as the opening fence).\n\
-         - ALWAYS include the fenced `mused-tool-call` block in the SAME message right after any intro sentence (e.g. \"Checking now:\").\n\
-         - NEVER end a message with \":\" or say you are calling a tool without including the fenced `mused-tool-call` block in that exact message — otherwise the bridge receives nothing to execute.\n\
-         - NEVER place a `mused-tool-call` block only inside private reasoning/thinking."
+         {\"tool\":\"workspace.read_file\",\"arguments\":{\"path\":\"README.md\"}}\n\
+         ```\n\
+         External MCP: {\"server\":\"s\",\"tool\":\"t\",\"arguments\":{}}"
     }
 
     /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
@@ -3251,64 +3255,66 @@ impl SessionMcpBridge {
                     }
                 }
                 if has_preview {
-                    priority_notes.push(format!(
-                        "- Prefer host browser preview tools (`{srv}.preview_*`) over built-in `desktop.*` for browser inspection and interaction."
-                    ));
+                    priority_notes.push(format!("prefer `{srv}.preview_*` over `desktop.*`"));
                 }
                 if has_device {
-                    priority_notes.push(format!(
-                        "- Prefer host device simulator/emulator tools (`{srv}.device_*`) over built-in `desktop.*` for mobile device workflows."
-                    ));
+                    priority_notes.push(format!("prefer `{srv}.device_*` over `desktop.*`"));
                 }
                 if is_external_desktop_name(srv) || (has_screenshot && has_desktop_action) {
-                    priority_notes.push(format!(
-                        "- Prefer external host desktop automation server `{srv}` over built-in `desktop.*` when both cover the target desktop surface."
-                    ));
+                    priority_notes.push(format!("prefer `{srv}` over `desktop.*`"));
                 }
             }
 
-            let mut lines = vec![format!("### Server `{srv}`")];
-            if is_builtin_desktop {
-                lines.push(format!(
-                    "Server instructions:\n{}",
-                    BuiltInDesktop::server_instructions()
-                ));
-            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.instructions()) {
-                lines.push(format!("Server instructions:\n{inst}"));
-            }
-            let small_server = tlist.len() <= 5;
+            // Compact catalog: the scaffold is visible in the user's thread,
+            // so one line per server, names + essential args only. Built-in
+            // workspace/desktop tools need no descriptions (names are
+            // self-evident); external tools keep a short first-sentence hint.
+            let prefix = format!("{srv}.");
+            let mut sigs: Vec<String> = Vec::new();
             for desc in tlist {
                 let raw_name = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let display_name = if raw_name.starts_with(&format!("{srv}.")) {
-                    raw_name.to_string()
-                } else {
-                    format!("{srv}.{raw_name}")
-                };
-                let params = summarize_schema_params(desc.get("inputSchema"));
-                let sig = if params.is_empty() {
-                    format!("`{display_name}()`")
-                } else {
-                    format!("`{display_name}({params})`")
-                };
-                let raw_desc = desc
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let summary = if raw_desc.is_empty() {
-                    String::new()
-                } else if small_server && raw_desc.contains('\n') {
-                    truncate_at_boundary(raw_desc, 600).replace('\n', " ")
-                } else {
-                    raw_desc.lines().next().unwrap_or("").to_string()
-                };
-                if summary.is_empty() {
-                    lines.push(format!("- {sig}"));
-                } else {
-                    lines.push(format!("- {sig}: {summary}"));
+                let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+                let params = compact_schema_params(
+                    desc.get("inputSchema"),
+                    is_builtin_ws || is_builtin_desktop,
+                );
+                let mut sig = format!("{short}({params})");
+                if !is_builtin_ws && !is_builtin_desktop {
+                    let raw_desc = desc
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    // Small servers: keep multi-line guidance (flattened,
+                    // capped); large catalogs get a short first-line hint.
+                    let hint = if tlist.len() <= 5 {
+                        truncate_at_boundary(&raw_desc.replace('\n', " "), 240)
+                    } else {
+                        truncate_at_boundary(raw_desc.lines().next().unwrap_or("").trim(), 80)
+                    };
+                    if !hint.trim().is_empty() {
+                        sig.push_str(&format!(" {}", hint.trim()));
+                    }
+                }
+                sigs.push(sig);
+            }
+            let mut section = if is_builtin_ws {
+                format!(
+                    "`{srv}.*` (cwd-confined, secrets refused): {}",
+                    sigs.join(", ")
+                )
+            } else {
+                format!("`{srv}.*`: {}", sigs.join("; "))
+            };
+            if is_builtin_desktop {
+                section.push_str(&format!("\n{}", BuiltInDesktop::server_instructions()));
+            } else if let Some(inst) = self.clients.get(srv).and_then(|c| c.instructions()) {
+                let inst = inst.trim();
+                if !inst.is_empty() {
+                    section.push_str(&format!("\n{}", truncate_at_boundary(inst, 300)));
                 }
             }
-            sections.push(lines.join("\n"));
+            sections.push(section);
         }
 
         if sections.is_empty() && self.diagnostics.is_empty() {
@@ -3317,13 +3323,10 @@ impl SessionMcpBridge {
 
         let mut blocks: Vec<String> = Vec::new();
         if !priority_notes.is_empty() {
-            blocks.push(format!(
-                "[Host Tool Priority]\n{}",
-                priority_notes.join("\n")
-            ));
+            blocks.push(format!("[Tool priority] {}", priority_notes.join("; ")));
         }
         if !sections.is_empty() {
-            blocks.push(format!("[Local MCP Tools]\n{}", sections.join("\n\n")));
+            blocks.push(format!("[Local MCP Tools]\n{}", sections.join("\n")));
         }
         if !self.diagnostics.is_empty() {
             let diag_lines: Vec<String> =

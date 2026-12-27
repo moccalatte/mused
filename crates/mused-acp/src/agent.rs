@@ -402,11 +402,6 @@ impl Default for ModelCache {
 }
 
 fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String {
-    let project_name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("workspace");
     let safe_sid: String = muse_session_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -417,18 +412,12 @@ fn build_session_isolation_preamble(cwd: &Path, muse_session_id: &str) -> String
     } else {
         format!("workspace/sessions/{safe_sid}/")
     };
+    // Compact: visible in the user's thread. Project/cwd/scratch + the two
+    // rules that matter (isolation, finish within the turn).
     format!(
-        "[Session & Project Isolation Scope]\n\
-         - Active project: `{project_name}`\n\
-         - Local workspace: `{}`\n\
-         - Session ID: `{muse_session_id}`\n\
-         - VM scratch directory for this thread: `{scratch_dir}`\n\
-         - Strict isolation rules:\n\
-           1. Scope ALL reasoning, status reports, code changes, browser tasks, and files strictly to this thread and project (`{project_name}`).\n\
-           2. Do NOT pull in, summarize, list, or mix memories, pending tasks, credentials, browser sessions, or background jobs from other projects or unrelated Muse threads unless the user explicitly asks about them by name.\n\
-           3. If the user asks what you are currently working on or your status, report ONLY work inside THIS thread (`{project_name}`) — never surface unrelated projects from global account memory.\n\
-           4. Store any temporary/generated VM files for this thread under `{scratch_dir}` so they stay isolated from other projects.\n\
-           5. ACP turn lifecycle: in this ACP client, once you end your turn the client stops listening and may close the idle session after ~2 minutes, so detached background jobs that finish later CANNOT push updates until the user sends another message. For work the user asked you to complete (renders, builds, tests, scripts, downloads), run and wait for completion WITHIN the active turn (emitting brief progress updates) instead of detaching them to the background and ending the turn early.",
+        "[Session] cwd `{}`, VM scratch `{scratch_dir}`. \
+         Stay scoped to this thread/project; don't mix other projects' memory/tasks \
+         unless asked. Finish within the turn (idle session may close ~2 min).",
         cwd.display()
     )
 }
@@ -3297,7 +3286,12 @@ impl MuseACPAgent {
                     .join("\n\n");
                 let digest = fnv1a_hex(&joined_preamble);
                 if last_preamble_hash.as_deref() != Some(digest.as_str()) {
-                    user_message = format!("{joined_preamble}\n\n{user_message}");
+                    // User prompt FIRST: the scaffold is visible in the Muse
+                    // thread, so the thread title/preview must be the user's
+                    // words, not bridge scaffolding.
+                    user_message = format!(
+                        "{user_message}\n\n---\n[mused session context]\n{joined_preamble}"
+                    );
                     let mut fields = Map::new();
                     fields.insert("preamble_hash".into(), Value::String(digest.clone()));
                     if let Ok(hashes_val) = serde_json::to_value(&block_hashes) {
@@ -3357,7 +3351,7 @@ impl MuseACPAgent {
                 };
                 if !changed_parts.is_empty() {
                     user_message = format!(
-                        "[Reloaded Session Context]\n\n{}\n\n{user_message}",
+                        "{user_message}\n\n---\n[mused reloaded context]\n{}",
                         changed_parts.join("\n\n")
                     );
                 }
@@ -3385,7 +3379,7 @@ impl MuseACPAgent {
                     .build_post_compaction_refresh(&cwd, &muse_sid, bridge.as_ref())
                     .await;
                 if !refresh_block.is_empty() {
-                    user_message = format!("{refresh_block}\n\n{user_message}");
+                    user_message = format!("{user_message}\n\n---\n{refresh_block}");
                 }
             }
         }
