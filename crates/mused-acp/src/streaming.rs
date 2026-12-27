@@ -19,10 +19,9 @@ use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
     collect_turn_reply, compute_safe_remainder, download_dir_for, event_session_id, event_text,
-    extract_history_events, extract_transcript_text, extract_widget_choices, format_size,
-    is_commentary_payload, is_main_stream_surface, latest_commentary_after, latest_streaming_reply,
-    normalize_remote_path, parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES,
-    STREAM_CAPABILITIES,
+    extract_history_events, extract_transcript_text, extract_widget_choices, is_commentary_payload,
+    is_main_stream_surface, latest_commentary_after, latest_streaming_reply, normalize_remote_path,
+    parse_resources, PlainTextChoiceStreamFilter, DEFAULT_MAX_AUTO_BYTES, STREAM_CAPABILITIES,
 };
 use mused_core::usage::UsageInfo;
 use mused_core::workspace::WorkspaceStateStore;
@@ -38,8 +37,8 @@ use crate::permissions::{
     PermissionAction, PermissionGate, PermissionRequest, PermissionRequester,
 };
 use crate::protocol::{
-    ContentToolCallContent, PlanEntry, PromptSuggestion, SessionToolCallContent, SessionUpdate,
-    TextContentBlock, ToolCallContent, ToolCallLocation,
+    ContentBlock, ContentToolCallContent, PlanEntry, PromptSuggestion, SessionToolCallContent,
+    SessionUpdate, TextContentBlock, ToolCallContent, ToolCallLocation,
 };
 
 /// Async sink for sending ACP updates/requests back to the connected ACP client.
@@ -849,33 +848,12 @@ pub fn file_attachment_separator(emitted_visible: &str) -> &'static str {
     }
 }
 
-fn is_embeddable_media_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
-    let ext = lower.rsplit('.').next().unwrap_or("");
-    matches!(
-        ext,
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "svg"
-            | "bmp"
-            | "avif"
-            | "mp4"
-            | "webm"
-            | "mov"
-            | "mp3"
-            | "wav"
-            | "ogg"
-            | "m4a"
-    )
-}
-
 /// Incremental streaming filter that rewrites Markdown image links (`![alt](...)`)
 /// AND plain Markdown links (`[label](...)`) pointing to Muse VM workspace paths
 /// (`sandbox://workspace/...`, `/home/hatch/workspace/...`, or `workspace/...`,
-/// optionally angle-bracketed) into local downloaded absolute paths inline.
+/// optionally angle-bracketed) into native ACP media content blocks. The file
+/// is downloaded to the agent host, then its bytes travel inline in the block
+/// so a client on another machine can render it.
 ///
 /// Only holds potential partial `![...` or `[...` tokens until a newline, closing `)`,
 /// or stream flush so normal prose streams without delay.
@@ -902,10 +880,10 @@ impl VmImageStreamFilter {
         alt: &str,
         raw_target: &str,
         backend: &Arc<dyn MuseBackend>,
-    ) -> String {
+    ) -> ContentBlock {
         let bang = if is_image_syntax { "!" } else { "" };
         let Some(candidate) = extract_vm_workspace_target(raw_target) else {
-            return format!("{bang}[{alt}]({raw_target})");
+            return ContentBlock::new(format!("{bang}[{alt}]({raw_target})"));
         };
 
         let norm_remote = match normalize_remote_path(candidate) {
@@ -920,19 +898,32 @@ impl VmImageStreamFilter {
                 } else {
                     alt.trim()
                 };
-                return format!("`{name}` (`{candidate}` — not downloaded: {e})");
+                return ContentBlock::new(format!(
+                    "`{name}` (`{candidate}` — not downloaded: {e})"
+                ));
             }
         };
 
-        let render_bang = if is_image_syntax || is_embeddable_media_path(&norm_remote) {
-            "!"
+        let fname_for_block = safe_leaf_filename(&norm_remote);
+        let label = if alt.trim().is_empty() {
+            fname_for_block.as_str()
         } else {
-            ""
+            alt.trim()
+        };
+        let mime = mused_core::media::guess_mime_type(&norm_remote);
+        let kind = if is_image_syntax || mime.starts_with("image/") {
+            "image"
+        } else if mime.starts_with("video/") {
+            "video"
+        } else if mime.starts_with("audio/") {
+            "audio"
+        } else {
+            "file"
         };
 
-        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote) {
+        if let Some(existing_local) = self.downloaded_by_remote.get(&norm_remote).cloned() {
             self.rendered_inline_paths.insert(norm_remote);
-            return format!("{render_bang}[{alt}]({})", existing_local.display());
+            return media_content_block(&existing_local, label, mime, kind);
         }
 
         let fname = safe_leaf_filename(&norm_remote);
@@ -945,9 +936,9 @@ impl VmImageStreamFilter {
             } else {
                 alt.trim()
             };
-            return format!(
+            return ContentBlock::new(format!(
                 "`{name}` (`{norm_remote}` — not downloaded: invalid destination filename)"
-            );
+            ));
         }
 
         match backend
@@ -959,7 +950,7 @@ impl VmImageStreamFilter {
                 self.downloaded_by_remote
                     .insert(norm_remote.clone(), abs.clone());
                 self.rendered_inline_paths.insert(norm_remote);
-                format!("{render_bang}[{alt}]({})", abs.display())
+                media_content_block(&abs, label, mime, kind)
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&dest);
@@ -969,20 +960,21 @@ impl VmImageStreamFilter {
                 } else {
                     alt.trim()
                 };
-                format!("`{name}` (`{norm_remote}` — not downloaded: {e})")
+                ContentBlock::new(format!("`{name}` (`{norm_remote}` — not downloaded: {e})"))
             }
         }
     }
 
-    /// Feed a streamed text chunk and return safe visible text with completed
-    /// VM image and `sandbox://workspace/...` link references rewritten inline.
-    pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> String {
+    /// Feed a streamed text chunk and return content blocks: text runs
+    /// plus one media block per completed VM workspace link reference.
+    pub async fn feed(&mut self, chunk: &str, backend: &Arc<dyn MuseBackend>) -> Vec<ContentBlock> {
         if chunk.is_empty() {
-            return String::new();
+            return Vec::new();
         }
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(chunk);
 
+        let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut out = String::with_capacity(buf.len());
         let mut cursor = 0usize;
 
@@ -1095,7 +1087,14 @@ impl VmImageStreamFilter {
                             let rewritten = self
                                 .rewrite_vm_link(is_image_syntax, &alt, &raw_target, backend)
                                 .await;
-                            out.push_str(&rewritten);
+                            if rewritten.is_text() {
+                                out.push_str(&rewritten.text);
+                            } else {
+                                if !out.is_empty() {
+                                    blocks.push(ContentBlock::new(std::mem::take(&mut out)));
+                                }
+                                blocks.push(rewritten);
+                            }
                             cursor = target_end + 1;
                         }
                     }
@@ -1103,23 +1102,224 @@ impl VmImageStreamFilter {
             }
         }
 
-        out
+        if !out.is_empty() {
+            blocks.push(ContentBlock::new(out));
+        }
+        blocks
     }
 
     /// Flush any incomplete trailing fragment at the end of a stream.
-    pub fn flush(&mut self) -> String {
-        std::mem::take(&mut self.held)
+    pub fn flush(&mut self) -> Vec<ContentBlock> {
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() {
+            Vec::new()
+        } else {
+            vec![ContentBlock::new(held)]
+        }
     }
 }
 
-/// Render remaining structured Muse media outputs directly inline without any
-/// `**Attachments:**` wrapper or duplicate bullet links under media embeds.
-pub fn render_attachments_markdown(
+/// Send content blocks to the client as `agent_message_chunk` updates,
+/// recording their text/placeholder labels in `emitted_visible` for
+/// separator and transcript accounting.
+pub async fn emit_agent_blocks(
+    sink: &Arc<dyn AcpClientSink>,
+    session_id: &str,
+    blocks: Vec<ContentBlock>,
+    emitted_visible: &mut String,
+) {
+    for block in blocks {
+        emitted_visible.push_str(&block.text);
+        sink.session_update(
+            session_id,
+            SessionUpdate::AgentMessageChunk { content: block },
+        )
+        .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media file -> ACP content block
+// ---------------------------------------------------------------------------
+
+/// Decoded-byte cap for media carried inline in an ACP content block.
+/// Generated images are normally well under this; anything larger is
+/// re-encoded (images) or downgraded to a `resource_link`.
+pub const MAX_INLINE_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    url::Url::from_file_path(&abs)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("file://{}", abs.display()))
+}
+
+/// Re-encode an oversize raster image as JPEG, shrinking until it fits
+/// `cap`. Only PNG/JPEG decode is compiled in; other formats return
+/// `None` and the caller falls back to a `resource_link`.
+fn reencode_image_under_cap(bytes: &[u8], cap: usize) -> Option<Vec<u8>> {
+    use std::io::Cursor;
+
+    let img = image::load_from_memory(bytes).ok()?;
+    for (max_dim, quality) in [
+        (2048u32, 82u8),
+        (1600, 78),
+        (1280, 72),
+        (1024, 65),
+        (800, 60),
+    ] {
+        let scaled = if img.width() > max_dim || img.height() > max_dim {
+            img.thumbnail(max_dim, max_dim)
+        } else {
+            img.clone()
+        };
+        let mut buf = Vec::new();
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(Cursor::new(&mut buf), quality);
+        if encoder.encode_image(&scaled).is_err() {
+            return None;
+        }
+        if buf.len() <= cap {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+/// Map a downloaded media file to the ACP content block a client can
+/// actually render: `image`/`audio` blocks with base64 data, an
+/// embedded `resource` blob for other files (video, documents), and a
+/// `resource_link` only when the bytes cannot travel inline (missing
+/// file, or over the cap and not re-encodable). Never emits markdown
+/// pointing at an agent-host path.
+pub fn media_content_block(path: &Path, name: &str, mime_type: &str, kind: &str) -> ContentBlock {
+    media_content_block_with_cap(path, name, mime_type, kind, MAX_INLINE_MEDIA_BYTES)
+}
+
+pub fn media_content_block_with_cap(
+    path: &Path,
+    name: &str,
+    mime_type: &str,
+    kind: &str,
+    cap: usize,
+) -> ContentBlock {
+    let mut block = media_content_block_inner(path, name, mime_type, kind, cap);
+    // Internal placeholder for transcript accounting; never serialized.
+    let label = if name.trim().is_empty() {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string()
+    } else {
+        name.trim().to_string()
+    };
+    block.text = if block.block_type == "image" {
+        format!("![{label}]")
+    } else {
+        format!("[{label}]")
+    };
+    block
+}
+
+fn media_content_block_inner(
+    path: &Path,
+    name: &str,
+    mime_type: &str,
+    kind: &str,
+    cap: usize,
+) -> ContentBlock {
+    use base64::Engine as _;
+
+    let display_name = if name.trim().is_empty() {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let declared_mime = mime_type.trim().to_ascii_lowercase();
+    let kind = kind.trim().to_ascii_lowercase();
+
+    let Ok(bytes) = std::fs::read(path) else {
+        let mime = if declared_mime.is_empty() {
+            Some(mused_core::media::guess_mime_type(&display_name).to_string())
+        } else {
+            Some(declared_mime)
+        };
+        return ContentBlock::resource_link(file_uri(path), display_name, mime, None);
+    };
+    let size = bytes.len() as u64;
+    let sniffed = sniff_image_mime(&bytes);
+    let mime = match sniffed {
+        Some(m) => m.to_string(),
+        None if !declared_mime.is_empty() => declared_mime,
+        None => mused_core::media::guess_mime_type(&display_name).to_string(),
+    };
+    let is_image = sniffed.is_some()
+        || (kind == "image" && mime.starts_with("image/") && mime != "image/svg+xml");
+    let is_audio = kind == "audio" || mime.starts_with("audio/");
+
+    if is_image {
+        if bytes.len() <= cap {
+            return ContentBlock::image(
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+                mime,
+            );
+        }
+        if let Some(encoded) = reencode_image_under_cap(&bytes, cap) {
+            return ContentBlock::image(
+                base64::engine::general_purpose::STANDARD.encode(&encoded),
+                "image/jpeg",
+            );
+        }
+        return ContentBlock::resource_link(file_uri(path), display_name, Some(mime), Some(size));
+    }
+    if is_audio && bytes.len() <= cap {
+        return ContentBlock::audio(
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+            mime,
+        );
+    }
+    if bytes.len() <= cap {
+        return ContentBlock::embedded_resource(
+            file_uri(path),
+            mime,
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        );
+    }
+    ContentBlock::resource_link(file_uri(path), display_name, Some(mime), Some(size))
+}
+
+/// Content blocks for structured reply resources that were not already
+/// rendered inline: one block per attachment, in order. Undownloaded
+/// resources degrade to a plain-text note (never a dead chip).
+pub fn attachment_content_blocks(
     resources: &[Value],
     rendered_inline_paths: &HashSet<String>,
-    emitted_visible: &str,
-) -> Option<String> {
-    let mut lines = Vec::new();
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
     for res in resources {
         if let Some(raw_remote) = res.get("remote_path").and_then(|v| v.as_str()) {
             let norm =
@@ -1128,7 +1328,6 @@ pub fn render_attachments_markdown(
                 continue;
             }
         }
-
         let downloaded = res
             .get("downloaded")
             .and_then(|v| v.as_bool())
@@ -1137,7 +1336,6 @@ pub fn render_attachments_markdown(
             .get("local_path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-
         if !downloaded || local_path.is_none() {
             if let Some(remote_path) = res.get("remote_path").and_then(|v| v.as_str()) {
                 let name = res
@@ -1149,82 +1347,28 @@ pub fn render_attachments_markdown(
                     .or_else(|| res.get("error"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("not downloaded");
-                lines.push(format!("- `{name}` (`{remote_path}`) — {reason}"));
+                blocks.push(ContentBlock::new(format!(
+                    "\n\n- `{name}` (`{remote_path}`) — {reason}"
+                )));
             }
             continue;
         }
-
         let lp = PathBuf::from(local_path.unwrap());
-        let abs_path = lp.canonicalize().unwrap_or(lp);
         let name = res
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                abs_path
-                    .file_name()
+                lp.file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("attachment")
                     .to_string()
             });
-        let mime = res
-            .get("mime_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let kind = res
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("file")
-            .trim()
-            .to_ascii_lowercase();
-
-        let path_str = abs_path.display().to_string();
-        if matches!(kind.as_str(), "image" | "video" | "audio")
-            || mime.starts_with("image/")
-            || mime.starts_with("video/")
-            || mime.starts_with("audio/")
-        {
-            lines.push(format!("![{name}]({path_str})"));
-            continue;
-        }
-
-        let mut meta_parts = Vec::new();
-        if !mime.is_empty() {
-            meta_parts.push(mime.clone());
-        }
-        if let (Some(w), Some(h)) = (
-            res.get("width").and_then(|v| v.as_u64()),
-            res.get("height").and_then(|v| v.as_u64()),
-        ) {
-            if w > 0 && h > 0 {
-                meta_parts.push(format!("{w}x{h}"));
-            }
-        }
-        if let Some(sz) = res.get("size_bytes").and_then(|v| v.as_u64()) {
-            meta_parts.push(format_size(sz));
-        }
-        let meta_suffix = if meta_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", meta_parts.join(", "))
-        };
-        lines.push(format!("- [{name}]({path_str}){meta_suffix}"));
+        let mime = res.get("mime_type").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = res.get("kind").and_then(|v| v.as_str()).unwrap_or("file");
+        blocks.push(media_content_block(&lp, &name, mime, kind));
     }
-
-    if lines.is_empty() {
-        None
-    } else {
-        let sep = if emitted_visible.is_empty() || emitted_visible.ends_with("\n\n") {
-            ""
-        } else if emitted_visible.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        Some(format!("{sep}{}", lines.join("\n")))
-    }
+    blocks
 }
 
 // ---------------------------------------------------------------------------
@@ -2066,17 +2210,8 @@ pub async fn run_muse_turn(
             if !sep.is_empty() {
                 streamed_raw.push(sep.to_string());
                 let vis_sep = choice_filter.push(&tool_filter.feed(sep));
-                let vis_sep = image_filter.feed(&vis_sep, backend).await;
-                if !vis_sep.is_empty() {
-                    emitted_visible.push_str(&vis_sep);
-                    sink.session_update(
-                        acp_session_id,
-                        SessionUpdate::AgentMessageChunk {
-                            content: TextContentBlock::new(vis_sep),
-                        },
-                    )
-                    .await;
-                }
+                let vis_sep_blocks = image_filter.feed(&vis_sep, backend).await;
+                emit_agent_blocks(sink, acp_session_id, vis_sep_blocks, emitted_visible).await;
             }
             *need_part_separator = false;
             chunk = chunk.trim_start_matches('\n');
@@ -2092,17 +2227,8 @@ pub async fn run_muse_turn(
         }
         streamed_raw.push(chunk.to_string());
         let vis = choice_filter.push(&tool_filter.feed(chunk));
-        let vis = image_filter.feed(&vis, backend).await;
-        if !vis.is_empty() {
-            emitted_visible.push_str(&vis);
-            sink.session_update(
-                acp_session_id,
-                SessionUpdate::AgentMessageChunk {
-                    content: TextContentBlock::new(vis),
-                },
-            )
-            .await;
-        }
+        let vis_blocks = image_filter.feed(&vis, backend).await;
+        emit_agent_blocks(sink, acp_session_id, vis_blocks, emitted_visible).await;
         if tool_filter.is_in_block() {
             *tool_call_flush_deadline = None;
         } else if tool_filter.has_calls() {
@@ -2142,18 +2268,15 @@ pub async fn run_muse_turn(
                         },
                         choice_filter.flush()
                     );
-                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-                    tail_img.push_str(&image_filter.flush());
-                    if !tail_img.is_empty() {
-                        emitted_visible.push_str(&tail_img);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(tail_img),
-                            },
-                        )
-                        .await;
-                    }
+                    let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                    tail_blocks.extend(image_filter.flush());
+                    emit_agent_blocks(
+                        &sink,
+                        &params.acp_session_id,
+                        tail_blocks,
+                        &mut emitted_visible,
+                    )
+                    .await;
                     turn_done = true;
                     break;
                 }
@@ -2170,18 +2293,15 @@ pub async fn run_muse_turn(
                         },
                         choice_filter.flush()
                     );
-                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-                    tail_img.push_str(&image_filter.flush());
-                    if !tail_img.is_empty() {
-                        emitted_visible.push_str(&tail_img);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(tail_img),
-                            },
-                        )
-                        .await;
-                    }
+                    let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                    tail_blocks.extend(image_filter.flush());
+                    emit_agent_blocks(
+                        &sink,
+                        &params.acp_session_id,
+                        tail_blocks,
+                        &mut emitted_visible,
+                    )
+                    .await;
                     turn_done = true;
                     break;
                 }
@@ -2919,18 +3039,15 @@ pub async fn run_muse_turn(
                         },
                         choice_filter.flush()
                     );
-                    let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-                    tail_img.push_str(&image_filter.flush());
-                    if !tail_img.is_empty() {
-                        emitted_visible.push_str(&tail_img);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(tail_img),
-                            },
-                        )
-                        .await;
-                    }
+                    let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                    tail_blocks.extend(image_filter.flush());
+                    emit_agent_blocks(
+                        &sink,
+                        &params.acp_session_id,
+                        tail_blocks,
+                        &mut emitted_visible,
+                    )
+                    .await;
 
                     // Pre-download valid batch resources concurrently while preserving exact
                     // original placement order when emitting markdown.
@@ -2938,7 +3055,10 @@ pub async fn run_muse_turn(
                     enum PresOutcome {
                         Skip,
                         Note(String),
-                        Rendered { rendered: String, is_media: bool },
+                        Rendered {
+                            block: Box<ContentBlock>,
+                            is_media: bool,
+                        },
                     }
                     let mut pres_futs = Vec::with_capacity(pres_resources.len());
                     for res in pres_resources {
@@ -3028,37 +3148,28 @@ pub async fn run_muse_turn(
                             || mime.starts_with("image/")
                             || mime.starts_with("video/")
                             || mime.starts_with("audio/");
-                        let declared_sz = res.get("size_bytes").and_then(|v| v.as_u64());
                         let backend_dl = Arc::clone(&backend);
 
                         pres_futs.push(futures_util::future::Either::Right(async move {
-                            let rendered = match backend_dl
+                            let block = match backend_dl
                                 .download_raw(&norm_rpath, &dest, Some(DEFAULT_MAX_AUTO_BYTES))
                                 .await
                             {
-                                Ok(written) => {
+                                Ok(_written) => {
                                     let abs_path = dest.canonicalize().unwrap_or(dest);
-                                    if is_media {
-                                        format!("![{disp}]({})", abs_path.display())
-                                    } else {
-                                        let sz = declared_sz.unwrap_or(written);
-                                        if sz > 0 {
-                                            format!(
-                                                "[{disp}]({}) ({})",
-                                                abs_path.display(),
-                                                format_size(sz)
-                                            )
-                                        } else {
-                                            format!("[{disp}]({})", abs_path.display())
-                                        }
-                                    }
+                                    media_content_block(&abs_path, &disp, &mime, &kind)
                                 }
                                 Err(e) => {
                                     let _ = std::fs::remove_file(&dest);
-                                    format!("`{disp}` (`{norm_rpath}` — not downloaded: {e})")
+                                    ContentBlock::new(format!(
+                                        "`{disp}` (`{norm_rpath}` — not downloaded: {e})"
+                                    ))
                                 }
                             };
-                            PresOutcome::Rendered { rendered, is_media }
+                            PresOutcome::Rendered {
+                                block: Box::new(block),
+                                is_media,
+                            }
                         }));
                     }
 
@@ -3079,19 +3190,29 @@ pub async fn run_muse_turn(
                                 .await;
                                 need_part_separator = true;
                             }
-                            PresOutcome::Rendered { rendered, is_media } => {
+                            PresOutcome::Rendered { block, is_media } => {
+                                let block = *block;
                                 let sep = if !is_media {
                                     file_attachment_separator(&emitted_visible)
                                 } else {
                                     leading_block_separator(&emitted_visible)
                                 };
-                                let chunk = format!("{sep}{rendered}");
-                                emitted_visible.push_str(&chunk);
-                                sink.session_update(
+                                let mut blocks = Vec::new();
+                                if block.is_text() {
+                                    // Download-failure note: keep the
+                                    // separator inside the text chunk.
+                                    blocks.push(ContentBlock::new(format!("{sep}{}", block.text)));
+                                } else {
+                                    if !sep.is_empty() {
+                                        blocks.push(ContentBlock::new(sep));
+                                    }
+                                    blocks.push(block);
+                                }
+                                emit_agent_blocks(
+                                    &sink,
                                     &params.acp_session_id,
-                                    SessionUpdate::AgentMessageChunk {
-                                        content: TextContentBlock::new(chunk),
-                                    },
+                                    blocks,
+                                    &mut emitted_visible,
                                 )
                                 .await;
                                 need_part_separator = true;
@@ -3171,18 +3292,15 @@ pub async fn run_muse_turn(
                                 },
                                 choice_filter.flush()
                             );
-                            let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-                            tail_img.push_str(&image_filter.flush());
-                            if !tail_img.is_empty() {
-                                emitted_visible.push_str(&tail_img);
-                                sink.session_update(
-                                    &params.acp_session_id,
-                                    SessionUpdate::AgentMessageChunk {
-                                        content: TextContentBlock::new(tail_img),
-                                    },
-                                )
-                                .await;
-                            }
+                            let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                            tail_blocks.extend(image_filter.flush());
+                            emit_agent_blocks(
+                                &sink,
+                                &params.acp_session_id,
+                                tail_blocks,
+                                &mut emitted_visible,
+                            )
+                            .await;
                             turn_done = true;
                             break;
                         } else if active_subagent_count > 0 || browser_task_active {
@@ -3621,17 +3739,14 @@ pub async fn run_muse_turn(
                     let tail_tool = tool_filter.flush();
                     if !tail_tool.is_empty() {
                         let tail_choice = choice_filter.push(&tail_tool);
-                        let tail_img = image_filter.feed(&tail_choice, &backend).await;
-                        if !tail_img.is_empty() {
-                            emitted_visible.push_str(&tail_img);
-                            sink.session_update(
-                                &params.acp_session_id,
-                                SessionUpdate::AgentMessageChunk {
-                                    content: TextContentBlock::new(tail_img),
-                                },
-                            )
-                            .await;
-                        }
+                        let tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                        emit_agent_blocks(
+                            &sink,
+                            &params.acp_session_id,
+                            tail_blocks,
+                            &mut emitted_visible,
+                        )
+                        .await;
                     }
                     if !tool_filter.has_calls()
                         && !commentary_tool_filter.has_calls()
@@ -3684,18 +3799,15 @@ pub async fn run_muse_turn(
                     },
                     choice_filter.flush()
                 );
-                let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-                tail_img.push_str(&image_filter.flush());
-                if !tail_img.is_empty() {
-                    emitted_visible.push_str(&tail_img);
-                    sink.session_update(
-                        &params.acp_session_id,
-                        SessionUpdate::AgentMessageChunk {
-                            content: TextContentBlock::new(tail_img),
-                        },
-                    )
-                    .await;
-                }
+                let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+                tail_blocks.extend(image_filter.flush());
+                emit_agent_blocks(
+                    &sink,
+                    &params.acp_session_id,
+                    tail_blocks,
+                    &mut emitted_visible,
+                )
+                .await;
 
                 // Split lane: when Muse emitted local MCP tool calls (e.g. `t3_thread_send`),
                 // dispatch them immediately even if a VM browser task or cloud subagent is active.
@@ -3807,17 +3919,14 @@ pub async fn run_muse_turn(
                 if !rem.is_empty() {
                     streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
-                    let vis = image_filter.feed(&vis, &backend).await;
-                    if !vis.is_empty() {
-                        emitted_visible.push_str(&vis);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(vis),
-                            },
-                        )
-                        .await;
-                    }
+                    let vis_blocks = image_filter.feed(&vis, &backend).await;
+                    emit_agent_blocks(
+                        &sink,
+                        &params.acp_session_id,
+                        vis_blocks,
+                        &mut emitted_visible,
+                    )
+                    .await;
                 }
                 break;
             }
@@ -3828,17 +3937,14 @@ pub async fn run_muse_turn(
                 if !rem.is_empty() {
                     streamed_raw.push(rem.clone());
                     let vis = choice_filter.push(&tool_filter.feed(&rem));
-                    let vis = image_filter.feed(&vis, &backend).await;
-                    if !vis.is_empty() {
-                        emitted_visible.push_str(&vis);
-                        sink.session_update(
-                            &params.acp_session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(vis),
-                            },
-                        )
-                        .await;
-                    }
+                    let vis_blocks = image_filter.feed(&vis, &backend).await;
+                    emit_agent_blocks(
+                        &sink,
+                        &params.acp_session_id,
+                        vis_blocks,
+                        &mut emitted_visible,
+                    )
+                    .await;
                 }
             }
 
@@ -3876,18 +3982,15 @@ pub async fn run_muse_turn(
             },
             choice_filter.flush()
         );
-        let mut tail_img = image_filter.feed(&tail_choice, &backend).await;
-        tail_img.push_str(&image_filter.flush());
-        if !tail_img.is_empty() {
-            emitted_visible.push_str(&tail_img);
-            sink.session_update(
-                &params.acp_session_id,
-                SessionUpdate::AgentMessageChunk {
-                    content: TextContentBlock::new(tail_img),
-                },
-            )
-            .await;
-        }
+        let mut tail_blocks = image_filter.feed(&tail_choice, &backend).await;
+        tail_blocks.extend(image_filter.flush());
+        emit_agent_blocks(
+            &sink,
+            &params.acp_session_id,
+            tail_blocks,
+            &mut emitted_visible,
+        )
+        .await;
     }
 
     // 7. Emit native prompt_suggestions_update chips when client advertises support.

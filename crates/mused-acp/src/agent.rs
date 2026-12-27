@@ -17,7 +17,7 @@ use uuid::Uuid;
 use mused_core::auth::check_cookies_valid;
 use mused_core::config::{config_vm_id, env_int, load_config_at, EnvMap, MusedPaths};
 use mused_core::media::{
-    download_dir_for, event_text, extract_history_events, extract_widget_choices, format_size,
+    download_dir_for, event_text, extract_history_events, extract_widget_choices,
     is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
     upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
 };
@@ -64,9 +64,9 @@ use crate::slash::{
     SlashOutcome,
 };
 use crate::streaming::{
-    file_attachment_separator, leading_block_separator, render_attachments_markdown, run_muse_turn,
-    safe_leaf_filename, sanitize_markdown_label, AcpClientSink, MuseBackend, MuseEventStream,
-    TurnParams,
+    attachment_content_blocks, emit_agent_blocks, file_attachment_separator,
+    leading_block_separator, media_content_block, run_muse_turn, safe_leaf_filename,
+    sanitize_markdown_label, AcpClientSink, MuseBackend, MuseEventStream, TurnParams,
 };
 use crate::AcpServerConfig;
 
@@ -1661,24 +1661,13 @@ impl MuseACPAgent {
                         || mime.starts_with("video/")
                         || mime.starts_with("audio/");
 
-                    let rendered = if dest.parent() == Some(dl_dir.as_path()) && dest.is_file() {
+                    let block = if dest.parent() == Some(dl_dir.as_path()) && dest.is_file() {
                         let abs_path = dest.canonicalize().unwrap_or(dest);
-                        if is_media {
-                            format!("![{disp}]({})", abs_path.display())
-                        } else {
-                            let sz = res
-                                .get("size_bytes")
-                                .and_then(|v| v.as_u64())
-                                .or_else(|| std::fs::metadata(&abs_path).ok().map(|m| m.len()))
-                                .unwrap_or(0);
-                            if sz > 0 {
-                                format!("[{disp}]({}) ({})", abs_path.display(), format_size(sz))
-                            } else {
-                                format!("[{disp}]({})", abs_path.display())
-                            }
-                        }
+                        media_content_block(&abs_path, &disp, &mime, &kind)
                     } else {
-                        format!("`{disp}` (`{norm_rpath}` — not cached locally)")
+                        TextContentBlock::new(format!(
+                            "`{disp}` (`{norm_rpath}` — not cached locally)"
+                        ))
                     };
 
                     let sep = if !is_media {
@@ -1686,16 +1675,16 @@ impl MuseACPAgent {
                     } else {
                         leading_block_separator(&emitted_visible)
                     };
-                    let chunk = format!("{sep}{rendered}");
-                    emitted_visible.push_str(&chunk);
-                    self.sink
-                        .session_update(
-                            session_id,
-                            SessionUpdate::AgentMessageChunk {
-                                content: TextContentBlock::new(chunk),
-                            },
-                        )
-                        .await;
+                    let mut blocks = Vec::new();
+                    if block.is_text() {
+                        blocks.push(TextContentBlock::new(format!("{sep}{}", block.text)));
+                    } else {
+                        if !sep.is_empty() {
+                            blocks.push(TextContentBlock::new(sep));
+                        }
+                        blocks.push(block);
+                    }
+                    emit_agent_blocks(&self.sink, session_id, blocks, &mut emitted_visible).await;
                     need_part_separator = true;
                 }
                 continue;
@@ -2776,19 +2765,10 @@ impl MuseACPAgent {
             non_patch_resources.push(res.clone());
         }
 
-        if let Some(md) = render_attachments_markdown(
-            &non_patch_resources,
-            rendered_inline_paths,
-            emitted_visible,
-        ) {
-            self.sink
-                .session_update(
-                    session_id,
-                    SessionUpdate::AgentMessageChunk {
-                        content: TextContentBlock::new(md),
-                    },
-                )
-                .await;
+        let blocks = attachment_content_blocks(&non_patch_resources, rendered_inline_paths);
+        if !blocks.is_empty() {
+            let mut visible = emitted_visible.to_string();
+            emit_agent_blocks(&self.sink, session_id, blocks, &mut visible).await;
         }
     }
 

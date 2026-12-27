@@ -578,20 +578,144 @@ pub struct SessionPromptResult {
 // Content Blocks, Tool Calls, Diffs, Locations, Slash Commands, Suggestions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One ACP content block (`text`, `image`, `audio`, `resource_link`,
+/// or embedded `resource`). Media blocks carry their bytes inline
+/// (base64 `data` / resource `blob`) so a client on another machine
+/// can render them; a bare path on the agent host cannot be opened
+/// remotely and renders as a dead label chip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TextContentBlock {
+pub struct ContentBlock {
     #[serde(rename = "type")]
     pub block_type: String,
+    /// Text payload for `text` blocks. For media blocks this holds an
+    /// internal placeholder label (e.g. `![chart.png]`) used for
+    /// transcript accounting; it is never serialized on the wire.
+    #[serde(default)]
     pub text: String,
+    /// Base64 payload for `image` / `audio` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Resource URI for `resource_link` (and optionally `image`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Embedded resource object (`{uri, mimeType, blob|text}`) for
+    /// `resource` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<Value>,
 }
 
-impl TextContentBlock {
+impl Serialize for ContentBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("type", &self.block_type)?;
+        if self.block_type == "text" {
+            map.serialize_entry("text", &self.text)?;
+        }
+        if let Some(data) = &self.data {
+            map.serialize_entry("data", data)?;
+        }
+        if let Some(mime_type) = &self.mime_type {
+            map.serialize_entry("mimeType", mime_type)?;
+        }
+        if let Some(uri) = &self.uri {
+            map.serialize_entry("uri", uri)?;
+        }
+        if let Some(name) = &self.name {
+            map.serialize_entry("name", name)?;
+        }
+        if let Some(title) = &self.title {
+            map.serialize_entry("title", title)?;
+        }
+        if let Some(description) = &self.description {
+            map.serialize_entry("description", description)?;
+        }
+        if let Some(size) = &self.size {
+            map.serialize_entry("size", size)?;
+        }
+        if let Some(resource) = &self.resource {
+            map.serialize_entry("resource", resource)?;
+        }
+        map.end()
+    }
+}
+
+/// Historical name; text is one variant of [`ContentBlock`].
+pub type TextContentBlock = ContentBlock;
+
+impl ContentBlock {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             block_type: "text".to_string(),
             text: text.into(),
+            ..Default::default()
         }
+    }
+
+    pub fn image(data_base64: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            block_type: "image".to_string(),
+            data: Some(data_base64.into()),
+            mime_type: Some(mime_type.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn audio(data_base64: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            block_type: "audio".to_string(),
+            data: Some(data_base64.into()),
+            mime_type: Some(mime_type.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn resource_link(
+        uri: impl Into<String>,
+        name: impl Into<String>,
+        mime_type: Option<String>,
+        size: Option<u64>,
+    ) -> Self {
+        Self {
+            block_type: "resource_link".to_string(),
+            uri: Some(uri.into()),
+            name: Some(name.into()),
+            mime_type,
+            size,
+            ..Default::default()
+        }
+    }
+
+    pub fn embedded_resource(
+        uri: impl Into<String>,
+        mime_type: impl Into<String>,
+        blob_base64: impl Into<String>,
+    ) -> Self {
+        Self {
+            block_type: "resource".to_string(),
+            resource: Some(serde_json::json!({
+                "uri": uri.into(),
+                "mimeType": mime_type.into(),
+                "blob": blob_base64.into(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.block_type == "text"
     }
 }
 

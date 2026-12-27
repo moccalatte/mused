@@ -560,7 +560,22 @@ async fn prompt_streams_deltas_renders_markdown_attachments_and_emits_suggestion
         !combined_text.contains("- [chart.png]("),
         "structured images must not emit duplicate bullet links"
     );
-    assert!(combined_text.contains("![chart.png]("));
+    assert!(
+        !combined_text.contains("![chart.png]("),
+        "no markdown path embed: {combined_text}"
+    );
+    let image_blocks: Vec<_> = updates
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } if content.block_type == "image" => {
+                Some(content)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(image_blocks.len(), 1, "one ACP image block");
+    assert_eq!(image_blocks[0].mime_type.as_deref(), Some("image/png"));
+    assert!(image_blocks[0].data.is_some(), "image bytes travel inline");
 
     let has_suggestions = updates.iter().any(|(_, u)| match u {
         SessionUpdate::PromptSuggestionsUpdate { suggestions } => {
@@ -937,14 +952,20 @@ async fn inline_vm_image_rewrites_across_chunk_splits_and_deduplicates_structure
         "Attachments wrapper must not appear: {combined}"
     );
     assert_eq!(
-        combined.matches("![Home](").count(),
+        combined.matches("![Home]").count(),
         1,
         "inline image must be rewritten once: {combined}"
     );
     assert_eq!(
-        combined.matches("01-home.jpg)").count(),
+        updates
+            .iter()
+            .filter(|(_, u)| matches!(
+                u,
+                SessionUpdate::AgentMessageChunk { content } if content.block_type == "image"
+            ))
+            .count(),
         1,
-        "structured resource must not duplicate inline image: {combined}"
+        "structured resource must not duplicate inline image block"
     );
     assert_eq!(
         backend
@@ -1027,11 +1048,14 @@ async fn inline_vm_image_download_failure_emits_clean_fallback_note() {
 }
 
 #[test]
-fn structured_image_renders_inline_with_clean_newline_spacing_and_no_attachments_banner() {
+fn structured_image_becomes_acp_image_block_without_attachments_banner() {
     let tmp = TempDir::new().unwrap();
     let img = tmp.path().join("img.webp");
-    fs::write(&img, b"RIFF").unwrap();
-    let abs = img.canonicalize().unwrap();
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&[0x24, 0, 0, 0]);
+    bytes.extend_from_slice(b"WEBPVP8 ");
+    bytes.extend_from_slice(&[0u8; 16]);
+    fs::write(&img, &bytes).unwrap();
     let resources = vec![json!({
         "downloaded": true,
         "local_path": img.display().to_string(),
@@ -1039,29 +1063,21 @@ fn structured_image_renders_inline_with_clean_newline_spacing_and_no_attachments
         "name": "img.webp",
         "mime_type": "image/webp",
         "kind": "image",
-        "size_bytes": 4
+        "size_bytes": bytes.len()
     })];
     let empty_inline = std::collections::HashSet::new();
 
-    // Prior text without trailing newline -> adds `\n\n`
-    let rendered =
-        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.")
-            .unwrap();
-    assert_eq!(rendered, format!("\n\n![img.webp]({})", abs.display()));
-    assert!(!rendered.contains("**Attachments:**"));
-    assert!(!rendered.contains("- [img.webp]("));
-
-    // Prior text ending with `\n` -> adds single `\n`
-    let rendered_one_nl =
-        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.\n")
-            .unwrap();
-    assert_eq!(rendered_one_nl, format!("\n![img.webp]({})", abs.display()));
-
-    // Prior text ending with `\n\n` -> adds `""` (no quadruple newlines)
-    let rendered_two_nl =
-        mused_acp::streaming::render_attachments_markdown(&resources, &empty_inline, "Done.\n\n")
-            .unwrap();
-    assert_eq!(rendered_two_nl, format!("![img.webp]({})", abs.display()));
+    let blocks = mused_acp::streaming::attachment_content_blocks(&resources, &empty_inline);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].block_type, "image");
+    assert_eq!(blocks[0].mime_type.as_deref(), Some("image/webp"));
+    assert!(blocks[0].data.is_some());
+    let wire = serde_json::to_string(&blocks[0]).unwrap();
+    assert!(!wire.contains("Attachments"), "no banner: {wire}");
+    assert!(
+        !wire.contains(&tmp.path().display().to_string()),
+        "no agent-host path on the wire: {wire}"
+    );
 }
 
 #[tokio::test]
@@ -1373,13 +1389,43 @@ async fn auto_download_confines_filename_and_fails_closed_on_invalid_remote_path
         })
         .collect();
     assert!(
-        combined.contains(&dl_root.display().to_string()),
-        "downloaded files must live strictly under download_dir: {combined}"
+        !combined.contains(&dl_root.display().to_string()),
+        "agent-host download path must not leak to the client: {combined}"
     );
-    assert!(combined.contains("safe.png)"));
-    assert!(combined.contains("safe2.png)"));
-    assert!(!combined.contains("pwned.png)"));
-    assert!(!combined.contains("escape.png)"));
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|(_, u)| matches!(
+                u,
+                SessionUpdate::AgentMessageChunk { content } if content.block_type == "image"
+            ))
+            .count(),
+        2,
+        "both safe images arrive as image blocks: {combined}"
+    );
+    // Downloaded bytes live strictly under download_dir, under safe names.
+    let mut downloaded_names = Vec::new();
+    let mut stack = vec![dl_root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                downloaded_names.push(name.to_string());
+            }
+        }
+    }
+    assert!(
+        downloaded_names.contains(&"safe.png".to_string()),
+        "{downloaded_names:?}"
+    );
+    assert!(
+        downloaded_names.contains(&"safe2.png".to_string()),
+        "{downloaded_names:?}"
+    );
+    assert!(!downloaded_names.contains(&"pwned.png".to_string()));
+    assert!(!downloaded_names.contains(&"escape.png".to_string()));
     drop(updates);
 
     // Direct test for fail-closed normalize_remote_path on invalid remote_path via history fallback
@@ -1703,19 +1749,30 @@ async fn delta_presentation_interleaves_media_inline_and_routes_text_progress_to
         .collect();
 
     let idx_h1 = visible.find("**1. EN Home**").expect("heading 1");
-    let idx_img1 = visible.find("a.jpg)").expect("image 1");
+    let idx_img1 = visible.find("![EN Home]").expect("image 1");
     let idx_h2 = visible.find("**2. EN Contact**").expect("heading 2");
-    let idx_img2 = visible.find("b.jpg)").expect("image 2");
+    let idx_img2 = visible.find("![EN Contact]").expect("image 2");
     assert!(
         idx_h1 < idx_img1 && idx_img1 < idx_h2 && idx_h2 < idx_img2,
         "media must interleave in exact order: {visible}"
     );
     assert!(
-        visible.contains("a.jpg)\n\n**2. EN Contact**"),
+        visible.contains("![EN Home]\n\n**2. EN Contact**"),
         "next heading must be separated cleanly by \\n\\n: {visible}"
     );
-    assert_eq!(visible.matches("a.jpg)").count(), 1, "no duplicates");
-    assert_eq!(visible.matches("b.jpg)").count(), 1, "no duplicates");
+    assert_eq!(visible.matches("![EN Home]").count(), 1, "no duplicates");
+    assert_eq!(visible.matches("![EN Contact]").count(), 1, "no duplicates");
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|(_, u)| matches!(
+                u,
+                SessionUpdate::AgentMessageChunk { content } if content.block_type == "image"
+            ))
+            .count(),
+        2,
+        "both images travel as ACP image blocks"
+    );
     assert!(!visible.contains("Opening the Chinese contact page"));
     assert!(thoughts.contains("Opening the Chinese contact page"));
 }
@@ -1787,8 +1844,18 @@ async fn sandbox_workspace_inline_image_rewrites_and_rejects_traversal() {
         })
         .collect();
 
-    assert!(visible.contains("![Shot]("));
-    assert!(visible.contains("foo.jpg)"));
+    assert!(visible.contains("![Shot]"), "placeholder label: {visible}");
+    assert!(
+        !visible.contains("foo.jpg)"),
+        "no agent-host path embed: {visible}"
+    );
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::AgentMessageChunk { content }
+            if content.block_type == "image"
+                && content.mime_type.as_deref() == Some("image/jpeg")
+                && content.data.is_some()
+    )));
     assert!(!visible.contains("![Bad]("));
     assert!(!visible.contains("sandbox://workspace/your_files/foo.jpg"));
     assert!(visible.contains("`Bad` (`sandbox://workspace/../../etc/passwd` — not downloaded:"));
@@ -1981,16 +2048,31 @@ async fn live_wire_delta_presentation_and_session_load_replay() {
     );
     assert!(!visible.contains(".hatch-browser"));
     assert!(
-        visible.contains("![EN home]("),
+        visible.contains("![EN home]"),
         "image label preserved: {visible}"
     );
+    assert!(updates.iter().any(|(_, u)| matches!(
+        u,
+        SessionUpdate::AgentMessageChunk { content }
+            if content.block_type == "image" && content.data.is_some()
+    )));
     assert!(
-        visible.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]("),
+        visible.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]"),
         "singular file attaches inline after colon with single space: {visible}"
     );
     assert!(
-        visible.contains("(1.4 MB)"),
-        "file size formatted cleanly: {visible}"
+        updates.iter().any(|(_, u)| matches!(
+            u,
+            SessionUpdate::AgentMessageChunk { content }
+                if content.block_type == "resource"
+                    && content
+                        .resource
+                        .as_ref()
+                        .and_then(|r| r.get("mimeType"))
+                        .and_then(|m| m.as_str())
+                        == Some("application/zip")
+        )),
+        "zip travels as embedded resource with its bytes"
     );
     drop(updates);
 
@@ -2085,8 +2167,19 @@ async fn live_wire_delta_presentation_and_session_load_replay() {
 
     assert!(!replayed.contains(".hatch-browser"));
     assert!(!replayed.contains("sandbox://"));
-    assert!(replayed.contains("**1. EN home**\n\n![EN home]("));
-    assert!(replayed.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]("));
+    assert!(
+        replayed.contains("**1. EN home**\n\n![EN home]"),
+        "replayed image placeholder: {replayed}"
+    );
+    assert!(replayed.contains("All 12 in one file: [yodeput-xyz-screenshots.zip]"));
+    assert!(
+        sink_raw.updates.lock().await.iter().any(|(_, u)| matches!(
+            u,
+            SessionUpdate::AgentMessageChunk { content }
+                if content.block_type == "image" && content.data.is_some()
+        )),
+        "replay must re-send the image as an ACP image block"
+    );
     assert!(replayed
         .contains("`Uncached shot` (`workspace/your_files/not-on-disk.jpg` — not cached locally)"));
 }
@@ -2224,10 +2317,13 @@ async fn subagent_and_browser_task_completion_waits_for_root_agent_followup_in_s
         "visible={visible}"
     );
     assert!(
-        visible.contains("**01 EN Home**\n\n![01-en-home]("),
+        visible.contains("**01 EN Home**\n\n![01-en-home]"),
         "final root-agent screenshots must arrive in Turn 1 without premature exit: {visible}"
     );
-    assert!(visible.contains("01.jpg)"), "visible={visible}");
+    assert!(
+        !visible.contains("01.jpg)"),
+        "no agent-host path embed: {visible}"
+    );
 }
 
 #[tokio::test]
@@ -3612,16 +3708,27 @@ async fn plain_markdown_sandbox_links_rewrite_inline_for_media_and_files() {
         "raw sandbox:// URL must never leak: {visible}"
     );
     assert!(
-        visible.contains("![Storyboard S02E05 (PNG)](")
-            && visible.contains("04_storyboard_v4.png)"),
-        "media link must be upgraded to inline image embed: {visible}"
+        visible.contains("![Storyboard S02E05 (PNG)]")
+            && !visible.contains("04_storyboard_v4.png)"),
+        "media link must become an image block, not a path embed: {visible}"
     );
     assert!(
-        visible.contains("[Report PDF](")
-            && visible.contains("report.pdf)")
-            && !visible.contains("![Report PDF]("),
-        "non-media file link must stay clickable file link: {visible}"
+        visible.contains("[Report PDF]") && !visible.contains("report.pdf)"),
+        "non-media file must become a resource block: {visible}"
     );
+    let blocks: Vec<_> = sink
+        .updates
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content } if !content.is_text() => {
+                Some(content.block_type.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks, vec!["image".to_string(), "resource".to_string()]);
     assert!(
         visible.contains("[Docs](https://example.com)"),
         "normal https markdown link must stay untouched: {visible}"
