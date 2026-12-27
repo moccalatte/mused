@@ -25,6 +25,7 @@ protocol is unversioned and can change without notice.
 | Approval watcher | A real Sentinel egress approval (HTTP POST, yellow) for the delegated session was auto-approved once and the request completed; the decision was written to `approvals.log`. |
 | Approvals poll / manual decide | A pending approval (smart-approve off) appeared in `muse_approvals`, was allowed once via `muse_approve`, and the task completed. |
 | Image generation | Generated image downloaded and verified (WebP, 1600×1600). |
+| Video assembly (not generation) | One delegated prompt had Muse assemble a 6 s kinetic-typography MP4 with code/FFmpeg on its VM (3 scenes, 1280×720, H.264, 30 fps, 180 frames, 88,340 bytes); downloaded via `mused download`, ffprobe-verified, and frames at 1/3/5 s checked readable. Turn took 30 s. |
 | Research / browser | Web research and a small browser task completed in one delegated prompt. |
 | Files | Upload then download round-trip, identical MD5. |
 | Memory | Read-only memory search via MCP and CLI. |
@@ -39,6 +40,8 @@ protocol is unversioned and can change without notice.
 - **Video generation** on the test account: the service replied
   "Video generation isn't available in your country or region." This
   is an account/region restriction, not something mused can bypass.
+  Assembling video with code/FFmpeg is a different path and is proven
+  above.
 - **Windows/macOS builds of this fork**: cross-checking from Linux
   stops at the C toolchain (`ring` needs `x86_64-w64-mingw32-gcc` for
   Windows and a macOS SDK/clang for Darwin targets), neither available

@@ -193,12 +193,14 @@ MCP delegation with a non-Muse supervisor, direct ACP prompts in the
 T3 Code and Troupe UIs, restart recovery, cancel mid-turn, red-tier
 prompts in `smart` and `full_auto`, approval-watcher auto-approve on a
 real Sentinel prompt, image generation with verified download,
+video assembly with code/FFmpeg (6 s MP4, ffprobe-verified),
 research/browser/files/memory/scheduled tasks, desktop screenshot
 opt-in, and multi-account isolation with a dummy account. Full matrix:
 [docs/TESTING.md](docs/TESTING.md).
 
 Limits: video generation is region-blocked on some accounts (the
-service refuses; mused reports that honestly). Windows/macOS builds
+service refuses; mused reports that honestly) — assembling video
+with code/FFmpeg works and is tested. Windows/macOS builds
 of this fork are unproven. Two real accounts live at once are unproven
 (isolation is proven with a dummy). The Muse protocol is unversioned;
 a server-side change can break this fork without notice.
