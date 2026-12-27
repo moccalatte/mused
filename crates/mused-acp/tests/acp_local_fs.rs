@@ -1827,3 +1827,99 @@ async fn workspace_read_skill_supports_monorepo_walkup_and_confined_subfiles() {
         .unwrap_err();
     assert!(err.to_string().contains("path traversal"));
 }
+
+#[tokio::test]
+async fn remote_windows_workspace_routes_text_io_through_client_fs() {
+    let client_fs = Arc::new(MockClientFs::new());
+    client_fs.files.lock().await.insert(
+        "C:/Users/takea/project/notes.md".into(),
+        "from thinkpad\n".into(),
+    );
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), None));
+    let wfs = ConfinedWorkspaceFS::new_remote(
+        "s1",
+        r"C:\Users\takea\project",
+        None,
+        ClientFsCaps {
+            read_text_file: true,
+            write_text_file: true,
+        },
+        Some(Arc::clone(&client_fs) as Arc<dyn ClientFsRequester>),
+        None,
+        gate,
+    )
+    .unwrap();
+    assert!(wfs.is_remote());
+
+    let read_out = wfs.read_file("notes.md", None, None).await.unwrap();
+    assert!(read_out.starts_with("from thinkpad\n"), "{read_out}");
+    assert_eq!(
+        client_fs.reads.lock().await[0],
+        "C:/Users/takea/project/notes.md"
+    );
+
+    wfs.write_file(
+        "sub/new.md",
+        "written remotely\n",
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client_fs.writes.lock().await[0].0,
+        "C:/Users/takea/project/sub/new.md"
+    );
+
+    // Confinement: traversal and other-drive paths are refused.
+    assert!(wfs.read_file("../secret.txt", None, None).await.is_err());
+    assert!(wfs
+        .read_file(r"D:\elsewhere\secret.txt", None, None)
+        .await
+        .is_err());
+    // Non-routable tools fail clearly instead of touching the local disk.
+    let err = wfs
+        .call_tool_rich(
+            "workspace.list_files",
+            &json!({"path": "."}),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("client-side"), "{err}");
+    // run_command without client terminal refuses local execution.
+    let err = wfs
+        .run_command("echo hi", None, 5, None, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("allowTerminal"), "{err}");
+}
+
+#[test]
+fn remote_workspace_rejects_roots_and_homes() {
+    let gate = Arc::new(PermissionGate::new(Some(AcpMode::Ask), None));
+    for bad in [
+        r"C:\",
+        r"C:\Users",
+        r"C:\Users\takea",
+        "/",
+        "/home",
+        "/home/morph",
+    ] {
+        assert!(
+            ConfinedWorkspaceFS::new_remote(
+                "s1",
+                bad,
+                None,
+                ClientFsCaps::default(),
+                None,
+                None,
+                Arc::clone(&gate),
+            )
+            .is_err(),
+            "expected {bad} rejected"
+        );
+    }
+}

@@ -1300,6 +1300,28 @@ impl MuseACPAgent {
                         .with_sink(Arc::clone(&self.sink)),
                 )
             })
+        } else if (fs_caps.read_text_file || fs_caps.write_text_file || client_terminal)
+            && !cwd.trim().is_empty()
+        {
+            // Workspace lives on the ACP client machine (e.g. Troupe on
+            // Windows spawning mused over SSH on Linux): route text file
+            // I/O through client fs/* and commands through terminal/*.
+            ConfinedWorkspaceFS::new_remote(
+                session_id,
+                cwd,
+                self.backend.env(),
+                fs_caps,
+                self.sink.fs_requester(),
+                self.sink.permission_requester(),
+                Arc::clone(&self.permissions),
+            )
+            .ok()
+            .map(|fs| {
+                Arc::new(
+                    fs.with_terminal(client_terminal, self.sink.terminal_requester())
+                        .with_sink(Arc::clone(&self.sink)),
+                )
+            })
         } else {
             None
         };

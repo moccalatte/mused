@@ -1,7 +1,7 @@
 # Testing evidence
 
 What has actually been exercised live, and what has not. Automated
-tests: `cargo test --workspace` (356 tests), plus `cargo fmt --check`
+tests: `cargo test --workspace` (358 tests), plus `cargo fmt --check`
 and `cargo clippy --workspace --all-targets -- -D warnings`, all green
 on Linux.
 
@@ -34,6 +34,7 @@ protocol is unversioned and can change without notice.
 | Desktop tools | Off by default (not listed). With `MUSED_DESKTOP_TOOLS=1`, 19 tools listed and a desktop screenshot was captured and verified as a valid JPEG. |
 | Multi-account | Dummy second account: isolated `auth.json`, `accounts` listing, invalid names rejected, default logout left the other account untouched, main account still authenticated. |
 | Session-less send | `muse_send` without `session_id` resolves the destination thread and returns its real `session_id` with the completed reply. |
+| Remote (client-side) workspace | ACP client simulated over SSH with a Windows cwd (`C:\Users\...\project`) while mused ran on Linux: initialize 3.6 s, session in `smart` mode, `workspace.read_file`/`write_file` routed through client `fs/*` with Windows paths and the written content verified client-side. Text read/write/edit route this way; list/glob/grep/delete/move are refused with a clear error, and `run_command` requires the client terminal capability (`allowTerminal`) instead of running on the mused host. |
 
 ## Proven impossible / blocked (with evidence)
 

@@ -155,6 +155,31 @@ fn is_windows_drive_absolute(raw: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
+/// Normalize a client-side path to forward slashes, resolving `.`/`..`
+/// lexically (no local filesystem access).
+fn normalize_remote_path(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    let prefix = if is_windows_drive_absolute(&unified) {
+        format!("{}/", &unified[..2])
+    } else if unified.starts_with('/') {
+        "/".to_string()
+    } else {
+        String::new()
+    };
+    let rest = &unified[prefix.len()..];
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
 /// Resolve `candidate` lexically while following any symlink (including dangling and
 /// directory symlinks) so escaping targets are always detected before I/O.
 fn resolve_with_symlinks(candidate: &Path) -> Result<PathBuf, MusedError> {
@@ -763,6 +788,11 @@ pub struct ConfinedWorkspaceFS {
     pub permissions: Arc<PermissionGate>,
     pub workspace_store: Option<WorkspaceStateStore>,
     pub sink: Option<Arc<dyn crate::streaming::AcpClientSink>>,
+    /// Some(normalized client-side cwd) when the workspace lives on the ACP
+    /// client machine (e.g. Troupe on Windows, mused on a Linux host via SSH).
+    /// File text I/O then routes through client `fs/*` only; nothing touches
+    /// the local disk under this path.
+    pub remote_cwd: Option<String>,
 }
 
 impl ConfinedWorkspaceFS {
@@ -810,7 +840,58 @@ impl ConfinedWorkspaceFS {
             permissions,
             workspace_store,
             sink: None,
+            remote_cwd: None,
         })
+    }
+
+    /// Workspace rooted on the ACP client machine. `cwd` is a client-side
+    /// absolute path (Windows `C:\\Users\\...` or Unix `/home/...`) that does
+    /// not exist locally; read/write/edit route via client `fs/*`, commands
+    /// via client `terminal/*` when advertised. Refuses drive/home roots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_remote(
+        session_id: impl Into<String>,
+        cwd: &str,
+        env: Option<&EnvMap>,
+        client_fs_caps: ClientFsCaps,
+        client_fs: Option<Arc<dyn ClientFsRequester>>,
+        permission_requester: Option<Arc<dyn PermissionRequester>>,
+        permissions: Arc<PermissionGate>,
+    ) -> Result<Self, MusedError> {
+        let normalized = normalize_remote_path(cwd);
+        let parts: Vec<&str> = normalized.split('/').filter(|x| !x.is_empty()).collect();
+        let windows = is_windows_drive_absolute(&normalized);
+        if !windows && !normalized.starts_with('/') {
+            return Err(MusedError::Validation(format!(
+                "remote workspace cwd must be absolute: {cwd:?}"
+            )));
+        }
+        // Refuse roots and home directories: C:/, C:/Users, C:/Users/<name>,
+        // /, /home, /home/<name>, /Users/<name>.
+        let min_parts = if windows { 4 } else { 3 };
+        if parts.len() < min_parts {
+            return Err(MusedError::Validation(format!(
+                "refusing root/home directory as remote workspace cwd: {cwd:?}"
+            )));
+        }
+        Ok(Self {
+            session_id: session_id.into(),
+            cwd: PathBuf::from(&normalized),
+            env: env.cloned(),
+            client_fs_caps,
+            client_fs,
+            client_terminal: false,
+            terminal_requester: None,
+            permission_requester,
+            permissions,
+            workspace_store: None,
+            sink: None,
+            remote_cwd: Some(normalized),
+        })
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote_cwd.is_some()
     }
 
     pub fn with_sink(mut self, sink: Arc<dyn crate::streaming::AcpClientSink>) -> Self {
@@ -847,6 +928,39 @@ impl ConfinedWorkspaceFS {
     /// Confinement only: read operations additionally enforce the secret denylist
     /// (see `guard_secret_read`), and mutations go through the permission gate.
     pub fn resolve_confined_path(&self, raw_path: &str) -> Result<PathBuf, MusedError> {
+        if let Some(root) = &self.remote_cwd {
+            if raw_path.contains('\0') || raw_path.trim().is_empty() {
+                return Err(MusedError::Validation(
+                    "path must not be empty or contain NUL bytes".into(),
+                ));
+            }
+            if is_windows_drive_relative(raw_path) {
+                return Err(MusedError::Validation(format!(
+                    "Drive-relative path is not permitted: {raw_path:?}"
+                )));
+            }
+            let unified = raw_path.replace('\\', "/");
+            let joined = if is_windows_drive_absolute(&unified) || unified.starts_with('/') {
+                normalize_remote_path(&unified)
+            } else {
+                normalize_remote_path(&format!("{root}/{unified}"))
+            };
+            let windows = is_windows_drive_absolute(root);
+            let confined = if windows {
+                joined
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", root.to_ascii_lowercase()))
+                    || joined.eq_ignore_ascii_case(root)
+            } else {
+                joined.starts_with(&format!("{root}/")) || joined == *root
+            };
+            if !confined {
+                return Err(MusedError::Validation(format!(
+                    "Path escapes session workspace root: {raw_path:?}"
+                )));
+            }
+            return Ok(PathBuf::from(joined));
+        }
         if raw_path.contains('\0') {
             return Err(MusedError::Validation(
                 "path must not contain NUL bytes".into(),
@@ -918,6 +1032,14 @@ impl ConfinedWorkspaceFS {
     }
 
     fn display_path(&self, resolved: &Path) -> String {
+        if let Some(root) = &self.remote_cwd {
+            let full = resolved.display().to_string();
+            let rel = full
+                .strip_prefix(&format!("{root}/"))
+                .unwrap_or("")
+                .to_string();
+            return if rel.is_empty() { ".".to_string() } else { rel };
+        }
         let rel = resolved
             .strip_prefix(&self.cwd)
             .map(|p| {
@@ -1278,6 +1400,29 @@ impl ConfinedWorkspaceFS {
     ) -> Result<WorkspaceToolOutput, MusedError> {
         let obj = arguments.as_object();
         let locations = self.extract_tool_locations(tool_name, arguments);
+        if self.is_remote()
+            && matches!(
+                tool_name,
+                "workspace.delete_file"
+                    | "workspace.delete"
+                    | "workspace.rm"
+                    | "workspace.move_file"
+                    | "workspace.move"
+                    | "workspace.mv"
+                    | "workspace.rename"
+                    | "workspace.list_files"
+                    | "workspace.list"
+                    | "workspace.ls"
+                    | "workspace.glob"
+                    | "workspace.grep"
+                    | "workspace.search"
+                    | "workspace.read_skill"
+            )
+        {
+            return Err(MusedError::Validation(format!(
+                "{tool_name} is not available for a client-side (remote) workspace: ACP fs/* only routes text read/write/edit. Use workspace.run_command (requires the client allowTerminal option) for listing, searching, moving, or deleting on the client machine."
+            )));
+        }
         match tool_name {
             "workspace.read_file" | "workspace.read" => {
                 let path = obj
@@ -1634,6 +1779,11 @@ impl ConfinedWorkspaceFS {
                         }
                         return Ok(content);
                     }
+                    Err(ClientFsError::Unsupported) if self.is_remote() => {
+                        return Err(MusedError::Validation(
+                            "client does not support fs/read_text_file".into(),
+                        ));
+                    }
                     Err(ClientFsError::Unsupported) => {}
                     Err(ClientFsError::NotFound) => {
                         return Err(MusedError::Validation(format!(
@@ -1920,6 +2070,11 @@ impl ConfinedWorkspaceFS {
                 {
                     Ok(content) => return Ok(Some(content)),
                     Err(ClientFsError::NotFound) => return Ok(None),
+                    Err(ClientFsError::Unsupported) if self.is_remote() => {
+                        return Err(MusedError::Validation(
+                            "client does not support fs/read_text_file".into(),
+                        ));
+                    }
                     Err(ClientFsError::Unsupported) => {}
                     Err(ClientFsError::Failed(_)) if !resolved.exists() => return Ok(None),
                     Err(ClientFsError::Failed(msg)) => {
@@ -1953,6 +2108,11 @@ impl ConfinedWorkspaceFS {
                     .await
                 {
                     Ok(()) => return Ok(()),
+                    Err(ClientFsError::Unsupported) if self.is_remote() => {
+                        return Err(MusedError::Validation(
+                            "client does not support fs/write_text_file".into(),
+                        ));
+                    }
                     Err(ClientFsError::Unsupported) => {}
                     Err(ClientFsError::NotFound | ClientFsError::Failed(_)) => {
                         return Err(MusedError::gateway_text(
@@ -2043,7 +2203,7 @@ impl ConfinedWorkspaceFS {
         {
             Some(sub) => {
                 let p = self.resolve_confined_path(sub)?;
-                if !p.is_dir() {
+                if !self.is_remote() && !p.is_dir() {
                     return Err(MusedError::Validation(format!(
                         "cwd is not a directory: {}",
                         self.display_path(&p)
@@ -2096,16 +2256,34 @@ impl ConfinedWorkspaceFS {
 
         let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_EXEC_TIMEOUT_SECS));
 
+        let remote_windows = self
+            .remote_cwd
+            .as_deref()
+            .map(is_windows_drive_absolute)
+            .unwrap_or(false);
         #[cfg(target_os = "windows")]
         let (shell_bin, shell_args) = (
             "cmd".to_string(),
             vec!["/C".to_string(), command.to_string()],
         );
         #[cfg(not(target_os = "windows"))]
-        let (shell_bin, shell_args) = (
-            "sh".to_string(),
-            vec!["-c".to_string(), command.to_string()],
-        );
+        let (shell_bin, shell_args) = if remote_windows {
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), command.to_string()],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec!["-c".to_string(), command.to_string()],
+            )
+        };
+        if self.is_remote() && !self.supports_client_terminal() {
+            return Err(MusedError::Validation(
+                "workspace.run_command on a client-side (remote) workspace requires the client terminal capability (enable allowTerminal for this agent in the ACP client); refusing to run it on the mused host instead."
+                    .into(),
+            ));
+        }
 
         // 1. Prefer native ACP `terminal/*` when client advertises `terminal: true`.
         if self.supports_client_terminal() {
