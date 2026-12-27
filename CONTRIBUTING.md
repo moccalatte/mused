@@ -1,6 +1,6 @@
 # Contributing to `mused`
 
-Thank you for your interest in contributing to `mused` (<https://github.com/yodeput/mused>)!
+Thank you for your interest in contributing to `mused` (<https://github.com/moccalatte/mused>)!
 
 `mused` is an unofficial, MIT-licensed muse ACP & MCP Server for personal Muse (`muse.ai`) cloud agents.
 
@@ -14,7 +14,7 @@ Thank you for your interest in contributing to `mused` (<https://github.com/yode
 Clone the repository and build the workspace:
 
 ```bash
-git clone https://github.com/yodeput/mused.git
+git clone https://github.com/moccalatte/mused.git
 cd mused
 cargo build --workspace
 ```
@@ -64,7 +64,7 @@ Please keep these project invariants in mind when making changes:
 2. Write focused commits using conventional prefixes (for example, `feat(cli): ...`, `fix(acp): ...`, `docs: ...`, `ci: ...`).
 3. Add or update unit/integration tests under `crates/*/tests/` covering your change.
 4. Verify `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass cleanly.
-5. Open a pull request on <https://github.com/yodeput/mused/pulls> and complete the PR checklist.
+5. Open a pull request on <https://github.com/moccalatte/mused/pulls> and complete the PR checklist.
 
 ## License and Attribution
 

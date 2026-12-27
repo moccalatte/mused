@@ -71,7 +71,7 @@ fn discover_local_skills_finds_project_and_user_skill_md() {
 }
 
 #[test]
-fn scan_workspace_files_respects_gitignore_and_includes_env_dotfiles_without_secret_denylist() {
+fn scan_workspace_files_respects_gitignore_and_excludes_secret_dotfiles() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
@@ -92,8 +92,8 @@ fn scan_workspace_files_respects_gitignore_and_includes_env_dotfiles_without_sec
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
 
     assert!(
-        paths.contains(&".env"),
-        "ZERO secret denylist: .env must be included when not in .gitignore; got {paths:?}"
+        !paths.contains(&".env"),
+        "secret denylist: .env must never be scanned for upload; got {paths:?}"
     );
     assert!(paths.contains(&"main.rs"));
     assert!(

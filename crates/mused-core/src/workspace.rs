@@ -1,5 +1,9 @@
-//! Workspace scanning (`.gitignore`-aware, ZERO filename secret denylist), delta sync,
+//! Workspace scanning (`.gitignore`-aware, secret-denylisted), delta sync,
 //! sensitive root checks, and validated `git apply` patch workflow.
+//!
+//! Secret files (see [`crate::approval::is_secret_path`]) are never scanned
+//! for upload unless the operator explicitly sets `MUSED_ALLOW_SECRET_READ=1`;
+//! skipped secrets are reported as a count only, never by name.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -15,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::approval::is_secret_path;
 use crate::config::{
-    atomic_write_json, env_float, env_int, file_lock, home_from_env, read_json_file, resolve_paths,
-    EnvMap,
+    atomic_write_json, env_bool, env_float, env_int, file_lock, home_from_env, read_json_file,
+    resolve_paths, EnvMap,
 };
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -362,16 +367,33 @@ fn is_excluded_dir_name(name: &str) -> bool {
     DEFAULT_EXCLUDED_DIRS.contains(&name) || name.ends_with(".egg-info")
 }
 
-/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate), standard VCS/build dir
-/// excludes, and size caps ONLY.
-///
-/// **Intentionally applies ZERO filename-based secret denylist**: dotfiles such as `.env` are
-/// included unless excluded by `.gitignore`.
-pub fn scan_workspace_files(
+/// Result of [`scan_workspace_files_with_report`]: uploadable files plus how
+/// many secret-denylisted files were skipped. Skipped secrets are reported
+/// as a count only — their names never leave this process.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceScan {
+    pub files: Vec<WorkspaceFile>,
+    pub skipped_secret_files: usize,
+}
+
+/// `true` only when the operator explicitly opted in to reading/syncing
+/// secret-denylisted files via `MUSED_ALLOW_SECRET_READ=1|true|yes|on`.
+pub fn allow_secret_read(env: Option<&EnvMap>) -> bool {
+    env_bool("MUSED_ALLOW_SECRET_READ", false, env)
+}
+
+/// Scan a workspace respecting `.gitignore` rules (via `ignore` crate),
+/// standard VCS/build dir excludes, size caps, and the secret denylist
+/// ([`is_secret_path`]): `.env`, `*.key`, `*.pem`, credentials, cookies and
+/// friends are skipped (counted in [`WorkspaceScan::skipped_secret_files`],
+/// never named) unless `MUSED_ALLOW_SECRET_READ=1`.
+pub fn scan_workspace_files_with_report(
     cwd: &Path,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Vec<WorkspaceFile>, MusedError> {
+    env: Option<&EnvMap>,
+) -> Result<WorkspaceScan, MusedError> {
+    let allow_secret = allow_secret_read(env);
     let root = cwd.canonicalize().map_err(|e| {
         MusedError::Validation(format!(
             "workspace directory not found {}: {e}",
@@ -386,7 +408,9 @@ pub fn scan_workspace_files(
     }
 
     // Configure WalkBuilder:
-    // - hidden(false): DO NOT skip dotfiles like `.env`, `.env.local`, `.gitignore`!
+    // - hidden(false): dotfiles are walked so the secret denylist (not
+    //   hidden-file skipping) decides what is excluded; `.gitignore` etc.
+    //   still sync.
     // - git_ignore(true): honor `.gitignore` files even outside a `.git` repo (`require_git(false)`).
     // - filter_entry: skip standard VCS/build directories (`.git`, `node_modules`, `target`, etc.).
     let walker = WalkBuilder::new(&root)
@@ -410,11 +434,13 @@ pub fn scan_workspace_files(
         .build();
 
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut skipped_secret_files = 0usize;
     for entry in walker.flatten() {
         if entry.depth() == 0 {
             continue;
         }
         let path = entry.path();
+        let mut symlink_target_rel: Option<PathBuf> = None;
         if path.is_symlink() {
             let Ok(target) = path.canonicalize() else {
                 continue;
@@ -422,10 +448,22 @@ pub fn scan_workspace_files(
             if !target.starts_with(&root) || !target.is_file() {
                 continue;
             }
+            symlink_target_rel = target.strip_prefix(&root).ok().map(Path::to_path_buf);
         } else if !path.is_file() {
             continue;
         }
         if let Ok(rel) = path.strip_prefix(&root) {
+            // Secret denylist on the workspace-relative path (so a workspace
+            // nested under e.g. `.ssh` cannot false-positive) and, for
+            // symlinks, on the resolved target's relative path too — an
+            // innocently named link to `.env` is still a secret.
+            if !allow_secret
+                && (is_secret_path(rel)
+                    || symlink_target_rel.as_deref().is_some_and(is_secret_path))
+            {
+                skipped_secret_files += 1;
+                continue;
+            }
             let rel_posix = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -462,7 +500,32 @@ pub fn scan_workspace_files(
         });
     }
 
-    Ok(files)
+    Ok(WorkspaceScan {
+        files,
+        skipped_secret_files,
+    })
+}
+
+/// [`scan_workspace_files_with_report`] against an injectable environment,
+/// returning only the uploadable files.
+pub fn scan_workspace_files_with_env(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    env: Option<&EnvMap>,
+) -> Result<Vec<WorkspaceFile>, MusedError> {
+    Ok(scan_workspace_files_with_report(cwd, max_file_bytes, max_total_bytes, env)?.files)
+}
+
+/// Scan a workspace for upload; secret-denylisted files are skipped unless
+/// `MUSED_ALLOW_SECRET_READ=1` in the process environment. See
+/// [`scan_workspace_files_with_report`] for the skipped-secret count.
+pub fn scan_workspace_files(
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<WorkspaceFile>, MusedError> {
+    scan_workspace_files_with_env(cwd, max_file_bytes, max_total_bytes, None)
 }
 
 pub fn build_repo_map(files: &[WorkspaceFile], max_entries: usize, max_chars: usize) -> String {
@@ -530,7 +593,9 @@ pub async fn push_cwd_to_vm(
         .unwrap_or_default();
 
     let cap = max_bytes.unwrap_or_else(|| get_auto_push_max_bytes(env));
-    let current = scan_workspace_files(&resolved, cap, cap)?;
+    let scan = scan_workspace_files_with_report(&resolved, cap, cap, env)?;
+    let skipped_secret_files = scan.skipped_secret_files;
+    let current = scan.files;
     let current_set: HashSet<&str> = current.iter().map(|f| f.path.as_str()).collect();
 
     let mut to_upload = Vec::new();
@@ -560,6 +625,11 @@ pub async fn push_cwd_to_vm(
     let mut next_files = prev_files.clone();
 
     for f in to_upload {
+        // Defense in depth: the scan already denylists secrets, but never
+        // upload one even if the scan rules change.
+        if !allow_secret_read(env) && is_secret_path(Path::new(&f.path)) {
+            continue;
+        }
         let remote_path = format!("{target_root}/{}", f.path);
         match fs::read(&f.abs_path) {
             Ok(raw) => {
@@ -649,6 +719,7 @@ pub async fn push_cwd_to_vm(
         "slug": slug,
         "remote_root": target_root,
         "total_files": current.len(),
+        "skipped_secret_files": skipped_secret_files,
         "uploaded": uploaded,
         "deleted": deleted,
         "unchanged": unchanged,
@@ -896,4 +967,73 @@ pub fn validate_and_apply_patch(
         touches_git,
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn empty_env() -> EnvMap {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn scan_skips_secret_beyond_preview_and_counts_without_naming() {
+        // Regression (C1): 25 innocuous a* files push `cert.key` past any
+        // 25-path preview; the scan itself must denylist it.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for i in 0..25 {
+            fs::write(root.join(format!("a{i:02}.txt")), "x").unwrap();
+        }
+        fs::write(root.join("cert.key"), "secret").unwrap();
+        fs::write(root.join(".env"), "API_KEY=x").unwrap();
+        fs::create_dir_all(root.join("z")).unwrap();
+        fs::write(root.join("z").join(".env"), "API_KEY=y").unwrap();
+        fs::write(root.join("cookies.txt"), "session=1").unwrap();
+
+        let env = empty_env();
+        let scan =
+            scan_workspace_files_with_report(root, 1024 * 1024, 10 * 1024 * 1024, Some(&env))
+                .unwrap();
+        let paths: Vec<&str> = scan.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths.len(), 25, "only the a* files sync: {paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("cert.key")));
+        assert!(!paths.iter().any(|p| p.contains(".env")));
+        assert!(!paths.iter().any(|p| p.contains("cookies")));
+        assert_eq!(scan.skipped_secret_files, 4);
+    }
+
+    #[test]
+    fn scan_secret_override_requires_explicit_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(".env"), "API_KEY=x").unwrap();
+        fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+
+        let mut env = empty_env();
+        env.insert("MUSED_ALLOW_SECRET_READ".into(), "1".into());
+        let scan =
+            scan_workspace_files_with_report(root, 1024 * 1024, 10 * 1024 * 1024, Some(&env))
+                .unwrap();
+        assert_eq!(scan.skipped_secret_files, 0);
+        assert!(scan.files.iter().any(|f| f.path == ".env"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_innocently_named_symlink_to_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(".env"), "API_KEY=x").unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+
+        let env = empty_env();
+        let scan =
+            scan_workspace_files_with_report(root, 1024 * 1024, 10 * 1024 * 1024, Some(&env))
+                .unwrap();
+        assert!(scan.files.is_empty(), "got {:?}", scan.files);
+        assert_eq!(scan.skipped_secret_files, 2);
+    }
 }

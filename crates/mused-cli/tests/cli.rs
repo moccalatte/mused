@@ -284,6 +284,10 @@ fn cli_acp_help_exposes_append_prompt_without_ansi() {
         out.contains("--append-prompt"),
         "mused acp --help must expose --append-prompt, got:\n{out}"
     );
+    assert!(
+        out.contains("smart") && out.contains("default: smart"),
+        "mused acp --help must expose smart as the default mode, got:\n{out}"
+    );
 }
 
 #[test]
@@ -449,4 +453,150 @@ fn cli_desktop_permissions_plain_and_json_zero_ansi() {
     let bad_parsed: Value = serde_json::from_str(&bad_out).expect("valid error JSON");
     assert_eq!(bad_parsed["ok"], json!(false));
     assert_eq!(bad_parsed["code"], json!("invalid_arguments"));
+}
+
+#[test]
+fn cli_mcp_help_exposes_profile_and_no_smart_approve_flags() {
+    let tmp = TempDir::new().unwrap();
+
+    let help = mused_cmd(&tmp).args(["mcp", "--help"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert_no_ansi(&help_out);
+    assert!(help_out.contains("--profile"), "{help_out}");
+    assert!(help_out.contains("delegate"), "{help_out}");
+    assert!(help_out.contains("full"), "{help_out}");
+    assert!(help_out.contains("--no-smart-approve"), "{help_out}");
+
+    // Invalid profile value is a syntax error (exit 1), never a server start.
+    let bad = mused_cmd(&tmp)
+        .args(["mcp", "--profile", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+}
+
+#[test]
+fn cli_doctor_reports_smart_approve_state() {
+    let tmp = TempDir::new().unwrap();
+
+    // Default: smart approve on.
+    let doc = mused_cmd(&tmp)
+        .env_remove("MUSED_SMART_APPROVE")
+        .env_remove("MUSED_MCP_PROFILE")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(parsed["smart_approve_enabled"], json!(true));
+    assert_eq!(parsed["mcp_profile"], json!("full"));
+    assert!(parsed.get("mcp_profile_error").is_none());
+
+    // Kill-switch env: off.
+    let doc_off = mused_cmd(&tmp)
+        .env("MUSED_SMART_APPROVE", "0")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let parsed_off: Value = serde_json::from_slice(&doc_off.stdout).unwrap();
+    assert_eq!(parsed_off["smart_approve_enabled"], json!(false));
+
+    // --no-smart-approve flag: off (sets MUSED_SMART_APPROVE=0 for process).
+    let doc_flag = mused_cmd(&tmp)
+        .env_remove("MUSED_SMART_APPROVE")
+        .args(["--no-smart-approve", "doctor", "--json"])
+        .output()
+        .unwrap();
+    let parsed_flag: Value = serde_json::from_slice(&doc_flag.stdout).unwrap();
+    assert_eq!(parsed_flag["smart_approve_enabled"], json!(false));
+
+    // Plain-text doctor shows the row.
+    let text = format_doctor_text(&json!({
+        "authenticated": true,
+        "cookies_path": "/tmp/auth.json",
+        "vm_status": "online",
+        "smart_approve_enabled": true,
+        "mcp_profile": "delegate"
+    }));
+    assert!(text.contains("Smart approve:"), "{text}");
+    assert!(text.contains("on (green/yellow auto"), "{text}");
+    assert!(text.contains("MCP profile:"), "{text}");
+    assert!(text.contains("delegate"), "{text}");
+}
+
+#[test]
+fn cli_doctor_invalid_mcp_profile_env_is_explicit_error_not_full() {
+    let tmp = TempDir::new().unwrap();
+
+    // Valid env profile is reported as-is.
+    let doc = mused_cmd(&tmp)
+        .env("MUSED_MCP_PROFILE", "delegate")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(parsed["mcp_profile"], json!("delegate"));
+    assert!(parsed.get("mcp_profile_error").is_none());
+
+    // Invalid env profile: explicit error field + exit 1, never a silent
+    // fallback report of "full".
+    let bad = mused_cmd(&tmp)
+        .env("MUSED_MCP_PROFILE", "delegat")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let parsed_bad: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(parsed_bad["mcp_profile"], Value::Null);
+    let err = parsed_bad["mcp_profile_error"].as_str().unwrap_or("");
+    assert!(err.contains("Invalid MUSED_MCP_PROFILE"), "{err}");
+    assert!(err.contains("delegat"), "{err}");
+
+    // Plain-text doctor shows the invalid profile, not "full".
+    let text = format_doctor_text(&json!({
+        "authenticated": true,
+        "cookies_path": "/tmp/auth.json",
+        "vm_status": "online",
+        "smart_approve_enabled": true,
+        "mcp_profile": null,
+        "mcp_profile_error": "Invalid MUSED_MCP_PROFILE \"delegat\": expected delegate or full."
+    }));
+    assert!(text.contains("MCP profile:"), "{text}");
+    assert!(text.contains("INVALID"), "{text}");
+    assert!(!text.contains("MCP profile: full"), "{text}");
+}
+
+#[test]
+fn cli_permissions_approve_rejects_broader_scope_before_gateway() {
+    // No auth/config in the temp dir: if the scope gate did not run
+    // before the gateway, these would fail with an auth/VM error
+    // instead of the explicit scope rejection.
+    let tmp = TempDir::new().unwrap();
+    for args in [
+        vec![
+            "permissions",
+            "approve",
+            "a1",
+            "allow_always",
+            "--scope",
+            "domain",
+        ],
+        vec![
+            "permissions",
+            "approve",
+            "a1",
+            "allow",
+            "--scope",
+            "session",
+        ],
+        vec!["permissions", "approve", "a1", "allow_session"],
+        vec!["permissions", "approve", "a1", "deny", "--scope", "domain"],
+    ] {
+        let out = mused_cmd(&tmp).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("not allowed"), "{args:?}: {stderr}");
+        assert!(stderr.contains("not downgraded"), "{args:?}: {stderr}");
+        assert_no_ansi(&stderr);
+    }
 }

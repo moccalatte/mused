@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use mused_core::approval::{normalize_approval_key, ROOT_AGENT_ID_KEYS, SESSION_ID_KEYS};
 use mused_core::config::{env_bool, EnvMap, MusedPaths};
 use mused_core::gateway::{Subscription, SubscriptionNext};
 use mused_core::media::{
@@ -173,18 +174,6 @@ pub struct TurnResult {
 // Strict Sentinel egress approval filtering & mapping
 // ---------------------------------------------------------------------------
 
-fn parse_trace_obj(raw: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
-    match raw {
-        Some(Value::Object(m)) => Some(m.clone()),
-        Some(Value::String(s)) if s.trim_start().starts_with('{') => {
-            serde_json::from_str::<Value>(s)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-        }
-        _ => None,
-    }
-}
-
 pub fn approval_id_of(approval: &Value) -> String {
     for key in ["approval_id", "id"] {
         if let Some(val) = approval.get(key) {
@@ -201,58 +190,194 @@ pub fn approval_id_of(approval: &Value) -> String {
     String::new()
 }
 
+/// Which identity an approval metadata key claims, if any. Keys are
+/// matched after dropping every non-alphanumeric character and
+/// lowercasing, so all spellings count the same: `session_id`,
+/// `sessionId`, `session_ids`, `sessionIds`, `SESSION-ID`, and likewise
+/// `thread_*`/`chat_*` and `root_agent_id`/`rootAgentId`/
+/// `root_agent_ids`/`rootAgentIds`. This mirrors (and slightly widens)
+/// the MCP watcher's key list: a foreign id under a camelCase or plural
+/// spelling must not be invisible here while the MCP watcher vetoes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityKind {
+    Session,
+    Root,
+}
+
+fn identity_kind(key: &str) -> Option<IdentityKind> {
+    // Shared with the MCP watcher and ACP classification collectors
+    // (`mused_core::approval`), so attribution and classification can
+    // never disagree about what a key spelling means.
+    let normalized = normalize_approval_key(key);
+    if SESSION_ID_KEYS.contains(&normalized.as_str()) {
+        Some(IdentityKind::Session)
+    } else if ROOT_AGENT_ID_KEYS.contains(&normalized.as_str()) {
+        Some(IdentityKind::Root)
+    } else {
+        None
+    }
+}
+
+/// Collect every session/thread/chat id and root-agent id an approval
+/// claims, recursively: top level, nested `details`/`request`/`metadata`/
+/// `trace` containers, arrays (entries keep their parent key, so
+/// `session_ids: ["ours", "other"]` claims both), JSON-encoded string
+/// containers, and numeric/boolean id values (a foreign numeric
+/// `session_id: 999` cannot hide behind our string id). Every key
+/// spelling counts (see [`identity_kind`]), like the MCP watcher.
+///
+/// `truncated` is set when the scan stops before exploring everything
+/// (nesting deeper than the depth cap with content still unexplored, or
+/// the id-count cap reached): attribution is then unprovable and the
+/// caller must fail closed, exactly like the MCP watcher. Without this,
+/// a foreign `session_id` nested past the depth cap (or flooded past
+/// the count cap) would be invisible and another session's approval
+/// could auto-approve as ours.
+fn collect_identity_ids(
+    value: &Value,
+    parent_key: Option<&str>,
+    session_ids: &mut Vec<String>,
+    root_ids: &mut Vec<String>,
+    depth: usize,
+    truncated: &mut bool,
+) {
+    let kind = parent_key.and_then(identity_kind);
+    if depth > 8 || session_ids.len() + root_ids.len() >= 4096 {
+        // Only unexplored content makes the scan partial: an empty
+        // container or a plain scalar leaf under a non-identity key
+        // past the cap hides no id. A scalar under an identity key
+        // past the cap is an unrecorded claim, so it does count.
+        let unexplored = match value {
+            Value::Object(map) => !map.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                (kind.is_some() && !trimmed.is_empty())
+                    || trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+            }
+            Value::Number(_) | Value::Bool(_) => kind.is_some(),
+            Value::Null => false,
+        };
+        if unexplored {
+            *truncated = true;
+        }
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                collect_identity_ids(item, Some(key), session_ids, root_ids, depth + 1, truncated);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_identity_ids(
+                    item,
+                    parent_key,
+                    session_ids,
+                    root_ids,
+                    depth + 1,
+                    truncated,
+                );
+            }
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                match kind {
+                    Some(IdentityKind::Session) => session_ids.push(trimmed.to_string()),
+                    Some(IdentityKind::Root) => root_ids.push(trimmed.to_string()),
+                    None => {}
+                }
+            }
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    collect_identity_ids(
+                        &parsed,
+                        parent_key,
+                        session_ids,
+                        root_ids,
+                        depth + 1,
+                        truncated,
+                    );
+                }
+            }
+        }
+        Value::Number(_) | Value::Bool(_) => match kind {
+            Some(IdentityKind::Session) => session_ids.push(value.to_string()),
+            Some(IdentityKind::Root) => root_ids.push(value.to_string()),
+            None => {}
+        },
+        Value::Null => {}
+    }
+}
+
 /// Strictly verify an egress approval belongs to `target_session_id`.
 ///
-/// Approvals with missing trace/session metadata or belonging to another
-/// session/thread ALWAYS return `false` so cross-session approvals never leak.
+/// Auto-approval attribution is all-match, never any-match: **every**
+/// session id found anywhere in the approval metadata must equal our
+/// session, and at least one must be present. A mixed payload (our id in
+/// one container, another session's id in another) is another session's
+/// approval wearing our id as camouflage and never auto-approves.
+/// Approvals with missing metadata likewise return `false`. When no
+/// session id is present at all, attribution falls back to root-agent
+/// ids, which must likewise be non-empty and all equal `root_agent_id`;
+/// a mismatched root id also vetoes an otherwise matching session.
+/// Any root-agent claim at all vetoes when our root id is unknown
+/// (`root_agent_id: None`, which is what production passes): the claim
+/// is unverifiable, so — exactly like the MCP watcher — the approval
+/// is never auto-approved on session id alone. A truncated identity
+/// scan (depth/count cap exceeded) is unprovable attribution and
+/// likewise returns `false`: never auto-approve.
 pub fn approval_matches_session(
     approval: &Value,
     target_session_id: &str,
     root_agent_id: Option<&str>,
 ) -> bool {
-    let Some(obj) = approval.as_object() else {
+    if !approval.is_object() {
         return false;
-    };
+    }
     let target = target_session_id.trim();
     let target_root = root_agent_id.map(str::trim).unwrap_or("");
     if target.is_empty() && target_root.is_empty() {
         return false;
     }
 
-    let trace = parse_trace_obj(obj.get("runtime_request_trace"));
-    let meta = parse_trace_obj(obj.get("metadata"));
-
     let mut session_candidates = Vec::new();
     let mut root_candidates = Vec::new();
+    let mut truncated = false;
+    collect_identity_ids(
+        approval,
+        None,
+        &mut session_candidates,
+        &mut root_candidates,
+        0,
+        &mut truncated,
+    );
+    // Fail closed on a partial scan: a foreign id past the depth cap
+    // or flooded past the count cap must not be invisible. Reaching
+    // the count cap at all is unprovable, even if every id seen is
+    // ours — the scan stopped before proving there is no other.
+    if truncated || session_candidates.len() + root_candidates.len() >= 4096 {
+        return false;
+    }
 
-    for container in [trace.as_ref(), Some(obj), meta.as_ref()]
-        .into_iter()
-        .flatten()
+    // A root-agent claim vetoes attribution unless every claimed root
+    // is the root we know: a disagreeing known root, and any claim at
+    // all when our root is unknown (production passes `None`), is
+    // unverifiable — like the MCP watcher, never auto-approve it.
+    if !root_candidates.is_empty()
+        && (target_root.is_empty() || root_candidates.iter().any(|c| c != target_root))
     {
-        for key in ["thread_id", "session_id", "chat_id"] {
-            if let Some(s) = container
-                .get(key)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                session_candidates.push(s.to_string());
-            }
-        }
-        if let Some(s) = container
-            .get("root_agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            root_candidates.push(s.to_string());
-        }
+        return false;
     }
-
     if !session_candidates.is_empty() {
-        return !target.is_empty() && session_candidates.iter().any(|c| c == target);
+        return !target.is_empty() && session_candidates.iter().all(|c| c == target);
     }
-    !target_root.is_empty() && root_candidates.iter().any(|c| c == target_root)
+    !target_root.is_empty()
+        && !root_candidates.is_empty()
+        && root_candidates.iter().all(|c| c == target_root)
 }
 
 pub fn extract_pending_approvals(payload: &Value) -> Vec<Value> {
@@ -286,12 +411,19 @@ pub fn extract_pending_approvals(payload: &Value) -> Vec<Value> {
 
 pub fn map_egress_decision(option_id: &str) -> Value {
     match option_id.trim().to_ascii_lowercase().as_str() {
-        "allow" | "allow_once" | "once" => json!({ "decision": "allow_once" }),
-        "allow_session" | "session" => {
-            json!({ "decision": "allow_session", "scope": "session" })
+        // `auto_approved` is the gate's internal id for a smart/mode
+        // auto-approval; on the wire it is a one-shot allow.
+        "allow" | "allow_once" | "once" | "auto_approved" => {
+            json!({ "decision": "allow_once" })
         }
-        "allow_always" | "always" | "domain" => {
-            json!({ "decision": "allow_always", "scope": "domain" })
+        // Persistent domain-wide and session-scoped allows are never
+        // sent to the gateway: a domain/session approved today could
+        // serve a checkout or send-message tomorrow, swallowing a red
+        // request the classifier never sees. Fail closed instead of
+        // silently downgrading to a one-shot allow the user did not
+        // choose. Egress allows are one-shot only.
+        "allow_session" | "session" | "allow_always" | "always" | "domain" => {
+            json!({ "decision": "reject_once" })
         }
         "reject" | "deny" | "reject_once" | "deny_once" => json!({ "decision": "reject_once" }),
         "reject_always" | "deny_always" => {
@@ -303,30 +435,114 @@ pub fn map_egress_decision(option_id: &str) -> Value {
     }
 }
 
+/// First string field among `keys`, preferring nested
+/// `details`/`request`/`metadata`/`trace` containers over the top level
+/// (the real method/url nest there while a benign domain sits on top),
+/// then any other nested object/array, including JSON-encoded strings.
+fn approval_field_recursive(value: &Value, keys: &[&str], depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            for container in [
+                "details",
+                "request",
+                "metadata",
+                "trace",
+                "runtime_request_trace",
+                "approval",
+            ] {
+                if let Some(nested) = map.get(container) {
+                    if let Some(found) = approval_field_recursive(nested, keys, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            for key in keys {
+                // A plural key carries an array (`urls: [...]`,
+                // `methods: [...]`); its first string entry counts.
+                let found = map.get(*key).and_then(|v| match v {
+                    Value::String(text) => Some(text.as_str()),
+                    Value::Array(items) => items.iter().find_map(|item| item.as_str()),
+                    _ => None,
+                });
+                if let Some(found) = found.map(str::trim).filter(|t| !t.is_empty()) {
+                    return Some(found.to_string());
+                }
+            }
+            map.values()
+                .find_map(|item| approval_field_recursive(item, keys, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| approval_field_recursive(item, keys, depth + 1)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|parsed| approval_field_recursive(&parsed, keys, depth + 1))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn format_approval_title(approval: &Value) -> String {
-    let method = approval
-        .get("method")
-        .or_else(|| approval.get("http_method"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_uppercase())
-        .unwrap_or_default();
-    let url = approval
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let domain = approval
-        .get("domain")
-        .or_else(|| approval.get("host"))
-        .or_else(|| approval.get("target"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let method = approval_field_recursive(
+        approval,
+        &[
+            "method",
+            "methods",
+            "http_method",
+            "http_methods",
+            "httpMethod",
+            "httpMethods",
+            "verb",
+            "verbs",
+        ],
+        0,
+    )
+    .map(|m| m.to_ascii_uppercase())
+    .unwrap_or_default();
+    let url = approval_field_recursive(
+        approval,
+        &[
+            "url",
+            "urls",
+            "uri",
+            "uris",
+            "href",
+            "hrefs",
+            "endpoint",
+            "endpoints",
+        ],
+        0,
+    )
+    .unwrap_or_default();
+    let domain = approval_field_recursive(
+        approval,
+        &[
+            "domain",
+            "domains",
+            "host",
+            "hosts",
+            "hostname",
+            "hostnames",
+            "target",
+            "targets",
+        ],
+        0,
+    )
+    .unwrap_or_default();
     let aid = approval_id_of(approval);
     let target = if !url.is_empty() {
-        url.to_string()
+        url.clone()
     } else if !domain.is_empty() {
-        domain.to_string()
+        domain
     } else if !aid.is_empty() {
         aid
     } else {
@@ -3755,4 +3971,238 @@ pub async fn run_muse_turn(
         last_browser_task_id,
         active_subagents,
     })
+}
+
+#[cfg(test)]
+mod egress_decision_tests {
+    use super::*;
+
+    #[test]
+    fn map_egress_decision_never_sends_allow_always() {
+        // Regression (C4): even a stale/hostile option id cannot become a
+        // persistent domain-wide allow on the wire.
+        for id in ["allow_always", "always", "domain"] {
+            assert_eq!(
+                map_egress_decision(id),
+                json!({ "decision": "reject_once" }),
+                "{id} must fail closed"
+            );
+        }
+        // allow_session is revoked too: one-shot only, fail closed.
+        for id in ["allow_session", "session"] {
+            assert_eq!(
+                map_egress_decision(id),
+                json!({ "decision": "reject_once" }),
+                "{id} must fail closed"
+            );
+        }
+        assert_eq!(
+            map_egress_decision("auto_approved"),
+            json!({ "decision": "allow_once" })
+        );
+    }
+    #[test]
+    fn approval_session_attribution_is_all_match_never_any_match() {
+        // Regression (watcher any-match): every session id in the
+        // metadata must be ours; a mixture never auto-approves.
+        let ours = "sess-ours";
+        // All ids ours, across containers: matches.
+        assert!(approval_matches_session(
+            &json!({
+                "session_id": ours,
+                "metadata": { "thread_id": ours },
+                "runtime_request_trace": "{\"chat_id\":\"sess-ours\"}"
+            }),
+            ours,
+            None,
+        ));
+        // Mixed: ours on top, another session nested: no match.
+        assert!(!approval_matches_session(
+            &json!({
+                "session_id": ours,
+                "metadata": { "thread_id": "sess-other" }
+            }),
+            ours,
+            None,
+        ));
+        // Mixed the other way: other on top, ours nested: no match.
+        assert!(!approval_matches_session(
+            &json!({
+                "session_id": "sess-other",
+                "details": { "request": { "session_id": ours } }
+            }),
+            ours,
+            None,
+        ));
+        // Stringified trace carrying another session: no match.
+        assert!(!approval_matches_session(
+            &json!({
+                "thread_id": ours,
+                "runtime_request_trace": "{\"session_id\":\"sess-other\"}"
+            }),
+            ours,
+            None,
+        ));
+        // No session metadata at all: no match; unknown target: no match.
+        assert!(!approval_matches_session(
+            &json!({ "domain": "example.com" }),
+            ours,
+            None,
+        ));
+        assert!(!approval_matches_session(
+            &json!({ "session_id": ours }),
+            "",
+            None,
+        ));
+        // Root-agent fallback is all-match too, and a mismatched root
+        // vetoes a matching session.
+        assert!(approval_matches_session(
+            &json!({ "metadata": { "root_agent_id": "root-1" } }),
+            "",
+            Some("root-1"),
+        ));
+        assert!(!approval_matches_session(
+            &json!({
+                "root_agent_id": "root-1",
+                "metadata": { "root_agent_id": "root-2" }
+            }),
+            "",
+            Some("root-1"),
+        ));
+        assert!(!approval_matches_session(
+            &json!({
+                "session_id": ours,
+                "metadata": { "root_agent_id": "root-2" }
+            }),
+            ours,
+            Some("root-1"),
+        ));
+    }
+
+    #[test]
+    fn approval_attribution_recognizes_every_identity_spelling_and_root_veto() {
+        // Regression (verifier5 Critical 1): ACP attribution only knew
+        // `thread_id`/`session_id`/`chat_id`/`root_agent_id` as plain
+        // strings, so camelCase/plural/array/numeric foreign ids were
+        // invisible here while the MCP watcher vetoed the same payload;
+        // and with production's unknown root (`None`) a root-agent
+        // claim never vetoed at all.
+        let ours = "s-mine";
+        for foreign in [
+            // camelCase nested behind our snake_case id.
+            json!({ "session_id": ours, "metadata": { "sessionId": "s-other" } }),
+            json!({ "session_id": ours, "metadata": { "threadId": "s-other" } }),
+            json!({ "session_id": ours, "metadata": { "chatId": "s-other" } }),
+            // Plural array mixing ours with another session.
+            json!({ "session_id": ours, "session_ids": [ours, "s-other"] }),
+            json!({ "session_id": ours, "sessionIds": [ours, "s-other"] }),
+            json!({ "session_id": ours, "metadata": { "thread_ids": ["s-other"] } }),
+            // Foreign numeric / boolean id behind our string id.
+            json!({ "session_id": ours, "metadata": { "session_id": 999 } }),
+            json!({ "session_id": ours, "session_ids": [ours, 999] }),
+            // Root claims in every spelling, root unknown (production).
+            json!({ "session_id": ours, "root_agent_id": "root-other" }),
+            json!({ "session_id": ours, "metadata": { "rootAgentId": "root-other" } }),
+            json!({ "session_id": ours, "root_agent_ids": ["root-other"] }),
+            json!({ "session_id": ours, "rootAgentIds": ["root-other"] }),
+            json!({ "session_id": ours, "metadata": { "root_agent_id": 42 } }),
+        ] {
+            assert!(
+                !approval_matches_session(&foreign, ours, None),
+                "foreign identity claim must veto: {foreign}"
+            );
+        }
+        // The same spellings carrying only our id still match, and a
+        // root claim matching a known root still matches.
+        for mine in [
+            json!({ "sessionId": ours, "metadata": { "session_ids": [ours] } }),
+            json!({ "sessionIds": [ours], "threadId": ours, "chat_ids": [ours] }),
+            json!({ "session_id": ours, "metadata": "{\"sessionId\":\"s-mine\"}" }),
+        ] {
+            assert!(
+                approval_matches_session(&mine, ours, None),
+                "our identity in any spelling must match: {mine}"
+            );
+        }
+        assert!(approval_matches_session(
+            &json!({ "session_id": ours, "rootAgentId": "root-1" }),
+            ours,
+            Some("root-1"),
+        ));
+        assert!(!approval_matches_session(
+            &json!({ "session_id": ours, "rootAgentIds": ["root-1", "root-2"] }),
+            ours,
+            Some("root-1"),
+        ));
+    }
+
+    #[test]
+    fn approval_attribution_fails_closed_when_identity_scan_truncates() {
+        // Regression (verifier4 Critical 1): the identity scan used to
+        // stop silently at depth > 8 / 4096 ids, so a foreign id past
+        // the cap was invisible and another session's approval could
+        // auto-approve as ours. Truncation = unprovable attribution.
+        let ours = "sess-ours";
+
+        // Foreign session id nested far past the depth cap, ours on top.
+        let mut nested = json!({ "session_id": "sess-other" });
+        for _ in 0..12 {
+            nested = json!({ "metadata": nested });
+        }
+        assert!(!approval_matches_session(
+            &json!({ "session_id": ours, "metadata": nested }),
+            ours,
+            None,
+        ));
+
+        // Foreign root id nested past the depth cap vetoes by truncation
+        // even though it is never actually seen.
+        let mut nested_root = json!({ "root_agent_id": "root-2" });
+        for _ in 0..12 {
+            nested_root = json!({ "trace": nested_root });
+        }
+        assert!(!approval_matches_session(
+            &json!({ "session_id": ours, "metadata": nested_root }),
+            ours,
+            Some("root-1"),
+        ));
+
+        // Flooding past the id-count cap: every id seen is ours, but the
+        // scan stopped early, so attribution is unprovable.
+        let flooded: Vec<Value> = (0..4096).map(|_| json!({ "session_id": ours })).collect();
+        assert!(!approval_matches_session(
+            &json!({ "session_id": ours, "items": flooded }),
+            ours,
+            None,
+        ));
+
+        // Sanity: the same shapes within the caps still match.
+        let mut shallow = json!({ "session_id": ours });
+        for _ in 0..3 {
+            shallow = json!({ "metadata": shallow });
+        }
+        assert!(approval_matches_session(
+            &json!({ "session_id": ours, "metadata": shallow }),
+            ours,
+            None,
+        ));
+    }
+
+    #[test]
+    fn approval_title_shows_nested_method_and_url() {
+        // Regression (K5 display): nested POST sendMessage must not
+        // present as the benign top-level domain.
+        let title = format_approval_title(&json!({
+            "approval_id": "apr-1",
+            "domain": "example.com",
+            "details": {
+                "method": "POST",
+                "url": "https://api.telegram.org/bot123/sendMessage"
+            }
+        }));
+        assert_eq!(
+            title,
+            "Approve Muse egress: POST https://api.telegram.org/bot123/sendMessage"
+        );
+    }
 }

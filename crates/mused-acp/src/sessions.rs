@@ -15,19 +15,31 @@ use crate::protocol::{SessionMode, SessionModeState};
 const SCHEMA_VERSION: u32 = 1;
 
 /// Native ACP permission modes.
+///
+/// `Smart` is the default: tiered smart auto-approve (green/yellow actions
+/// auto-approve and are logged; red/unknown actions always prompt). The
+/// legacy `ask` / `auto_edits` / `full_auto` modes keep working, but
+/// red/unknown actions prompt in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpMode {
+    Smart,
     Ask,
     AutoEdits,
     FullAuto,
 }
 
 impl AcpMode {
-    pub const ALL: [AcpMode; 3] = [AcpMode::Ask, AcpMode::AutoEdits, AcpMode::FullAuto];
+    pub const ALL: [AcpMode; 4] = [
+        AcpMode::Smart,
+        AcpMode::Ask,
+        AcpMode::AutoEdits,
+        AcpMode::FullAuto,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            AcpMode::Smart => "smart",
             AcpMode::Ask => "ask",
             AcpMode::AutoEdits => "auto_edits",
             AcpMode::FullAuto => "full_auto",
@@ -36,6 +48,7 @@ impl AcpMode {
 
     pub fn display_name(&self) -> &'static str {
         match self {
+            AcpMode::Smart => "Smart auto-approve",
             AcpMode::Ask => "Ask before actions",
             AcpMode::AutoEdits => "Auto-sync & apply",
             AcpMode::FullAuto => "Full auto",
@@ -44,17 +57,26 @@ impl AcpMode {
 
     pub fn description(&self) -> &'static str {
         match self {
+            AcpMode::Smart => {
+                "Tiered smart auto-approve: green (reads, workspace edits, tests, research) \
+                 and yellow (installs, git push, downloads, ordinary POSTs) actions \
+                 auto-approve and are logged; red (payments, secrets, irreversible deletes, \
+                 sending messages, sudo) and unknown actions always prompt. Kill switch: \
+                 MUSED_SMART_APPROVE=0."
+            }
             AcpMode::Ask => {
                 "Prompt before syncing workspace files, editing or patching local files, \
                  running local MCP tools, or approving Muse network egress."
             }
             AcpMode::AutoEdits => {
                 "Auto-approve workspace sync, confined local file edits, and validated git \
-                 patches; still prompt for local MCP tools and Muse egress approvals."
+                 patches; still prompt for local MCP tools, Muse egress approvals, and any \
+                 red/unknown action."
             }
             AcpMode::FullAuto => {
                 "Auto-approve workspace sync, local file edits, validated patches, and local \
-                 MCP tool calls; still prompt for Muse cloud Sentinel egress approvals."
+                 MCP tool calls; still prompt for Muse cloud Sentinel egress approvals and \
+                 any red/unknown action."
             }
         }
     }
@@ -62,28 +84,34 @@ impl AcpMode {
     /// Parse strictly, returning `Err` for unsupported mode strings.
     pub fn parse_strict(raw: &str) -> Result<Self, MusedError> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "smart" => Ok(AcpMode::Smart),
             "ask" => Ok(AcpMode::Ask),
             "auto_edits" => Ok(AcpMode::AutoEdits),
             "full_auto" => Ok(AcpMode::FullAuto),
             _ => Err(MusedError::Validation(format!(
-                "Unsupported mode: {raw:?}; expected one of ask, auto_edits, full_auto"
+                "Unsupported mode: {raw:?}; expected one of smart, ask, auto_edits, full_auto"
             ))),
         }
     }
 
-    /// Normalize a mode string with a safe fallback (`ask` if fallback is also invalid).
+    /// Normalize a mode string: unset/empty uses `fallback`; a non-empty
+    /// unrecognized value fails closed to `AcpMode::Ask` (a typo of `ask`
+    /// must never silently enable auto-approval).
     pub fn normalize(raw: Option<&str>, fallback: AcpMode) -> Self {
-        raw.and_then(|s| Self::parse_strict(s).ok())
-            .unwrap_or(fallback)
+        match raw.map(str::trim) {
+            None | Some("") => fallback,
+            Some(value) => Self::parse_strict(value).unwrap_or(AcpMode::Ask),
+        }
     }
 
-    /// Read `MUSED_DEFAULT_MODE` from env (defaulting to `AcpMode::Ask`).
+    /// Read `MUSED_DEFAULT_MODE` from env (defaulting to `AcpMode::Smart`
+    /// when unset/empty; unrecognized values fail closed to `Ask`).
     pub fn from_env(env: Option<&EnvMap>) -> Self {
         let raw = match env {
             Some(map) => map.get("MUSED_DEFAULT_MODE").cloned(),
             None => std::env::var("MUSED_DEFAULT_MODE").ok(),
         };
-        Self::normalize(raw.as_deref(), AcpMode::Ask)
+        Self::normalize(raw.as_deref(), AcpMode::Smart)
     }
 
     pub fn to_mode_state(self) -> SessionModeState {

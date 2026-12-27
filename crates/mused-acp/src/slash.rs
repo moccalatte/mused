@@ -15,7 +15,7 @@ use mused_core::media::{download_dir_for, format_size, normalize_remote_path};
 use mused_core::skills::{discover_local_skills, load_local_skill_text, DEFAULT_AUTO_SKILLS_MAX};
 use mused_core::workspace::{
     get_auto_push_max_bytes, is_sensitive_root, is_syncable_project_dir, parse_unified_diff_paths,
-    patch_touches_git, project_slug, scan_workspace_files, validate_and_apply_patch,
+    patch_touches_git, project_slug, scan_workspace_files_with_report, validate_and_apply_patch,
     WorkspaceStateStore,
 };
 
@@ -31,16 +31,14 @@ use crate::protocol::{
     TextContentBlock, ToolCallContent, ToolCallLocation, UnstructuredCommandInput,
 };
 use crate::streaming::{
-    approval_id_of, approval_matches_session, extract_pending_approvals, map_egress_decision,
-    AcpClientSink, MuseBackend,
+    approval_id_of, approval_matches_session, extract_pending_approvals, format_approval_title,
+    map_egress_decision, AcpClientSink, MuseBackend,
 };
 
 pub const PUSH_PREVIEW_LIMIT: usize = 25;
 
 pub const APPROVE_DECISIONS: &[&str] = &[
     "allow_once",
-    "allow_session",
-    "allow_always",
     "reject_once",
     "reject_always",
     "deny",
@@ -118,7 +116,7 @@ pub fn available_slash_commands() -> Vec<AvailableCommand> {
             description:
                 "List or decide pending Muse Sentinel egress approvals for this session".into(),
             input: cmd_input(
-                "<approval_id> <allow_once|allow_session|allow_always|reject_once|reject_always>",
+                "<approval_id> <allow_once|reject_once|reject_always>",
             ),
         },
         AvailableCommand {
@@ -443,6 +441,88 @@ pub fn build_patch_diff_contents(
     (diffs, locations)
 }
 
+/// Delete/rename markers extracted from patch text itself.
+///
+/// The permission gate never sees the diff body, so these markers are
+/// forwarded in raw input (`deletes_files`/`deleted_files`,
+/// `renames`/`renamed_files`): a patch deleting `src/old.rs` must reach
+/// the gate as red, and a rename/copy (which can overwrite) as yellow,
+/// instead of classifying green from its candidate paths alone.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PatchFileMarkers {
+    pub deleted_files: Vec<String>,
+    pub renamed_files: Vec<String>,
+}
+
+fn clean_patch_header_path(rest: &str) -> String {
+    let rest = rest.trim().split('\t').next().unwrap_or("").trim();
+    let rest = rest.trim_matches('"').trim_matches('\'');
+    rest.strip_prefix("a/")
+        .or_else(|| rest.strip_prefix("b/"))
+        .unwrap_or(rest)
+        .to_string()
+}
+
+pub fn patch_file_markers(patch_text: &str) -> PatchFileMarkers {
+    let mut markers = PatchFileMarkers::default();
+    let push = |list: &mut Vec<String>, path: String| {
+        if !path.is_empty() && path != "/dev/null" && !list.contains(&path) {
+            list.push(path);
+        }
+    };
+    let mut last_minus: Option<String> = None;
+    let mut last_diff_a: Option<String> = None;
+    let mut saw_deleted_mode = false;
+    for line in patch_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+            // A deleted-file header with no ---/+++ pair still names its
+            // file on the `diff --git a/<path> b/<path>` line.
+            if saw_deleted_mode {
+                if let Some(path) = last_diff_a.take() {
+                    push(&mut markers.deleted_files, path);
+                }
+            }
+            saw_deleted_mode = false;
+            last_minus = None;
+            last_diff_a = rest.split_whitespace().next().map(clean_patch_header_path);
+        } else if trimmed == "deleted file mode" || trimmed.starts_with("deleted file mode ") {
+            saw_deleted_mode = true;
+        } else if let Some(rest) = trimmed.strip_prefix("Delete File:") {
+            push(&mut markers.deleted_files, clean_patch_header_path(rest));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("rename from ")
+            .or_else(|| trimmed.strip_prefix("rename to "))
+            .or_else(|| trimmed.strip_prefix("copy from "))
+            .or_else(|| trimmed.strip_prefix("copy to "))
+        {
+            push(&mut markers.renamed_files, clean_patch_header_path(rest));
+        } else if let Some(rest) = trimmed.strip_prefix("--- ") {
+            let path = clean_patch_header_path(rest);
+            last_minus = if path == "/dev/null" {
+                None
+            } else {
+                Some(path)
+            };
+        } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
+            let path = clean_patch_header_path(rest);
+            if path == "/dev/null" {
+                if let Some(deleted) = last_minus.take().or_else(|| last_diff_a.clone()) {
+                    push(&mut markers.deleted_files, deleted);
+                }
+                saw_deleted_mode = false;
+            }
+            last_minus = None;
+        }
+    }
+    if saw_deleted_mode {
+        if let Some(path) = last_diff_a.take().or(last_minus) {
+            push(&mut markers.deleted_files, path);
+        }
+    }
+    markers
+}
+
 /// Validate a patch via `mused_core::workspace::validate_and_apply_patch`, emit full
 /// `ToolCallStart -> PermissionGate -> ToolCallProgress` lifecycle, honor `.git/**`
 /// override, and apply if approved.
@@ -498,12 +578,29 @@ pub async fn apply_validated_patch_with_permission(
     let (diffs, locations) = build_patch_diff_contents(cwd, patch_text, &files);
     let git_meta = report.touches_git || patch_touches_git_dir(cwd, &files);
 
+    let markers = patch_file_markers(patch_text);
     let plural = if files.len() == 1 { "" } else { "s" };
     let mut title = format!("Apply patch {label} ({} file{plural})", files.len());
+    if !markers.deleted_files.is_empty() {
+        title = format!("{title}; deletes {}", markers.deleted_files.join(", "));
+    }
+    if !markers.renamed_files.is_empty() {
+        title = format!("{title}; renames {}", markers.renamed_files.join(", "));
+    }
     if git_meta {
         title = format!("WARNING (.git metadata): {title}");
     }
-    let mut patch_raw_input = json!({ "patch": label, "files": files });
+    // Forward delete/rename markers from the patch text to the gate: it
+    // never sees the diff body, and candidate paths alone classify a
+    // file-deleting patch green.
+    let mut patch_raw_input = json!({
+        "patch": label,
+        "files": files,
+        "deletes_files": !markers.deleted_files.is_empty(),
+        "deleted_files": markers.deleted_files,
+        "renames": !markers.renamed_files.is_empty(),
+        "renamed_files": markers.renamed_files,
+    });
     if git_meta {
         patch_raw_input["warning"] = Value::String(GIT_METADATA_WARNING.to_string());
     }
@@ -1208,6 +1305,14 @@ pub async fn handle_slash_command(
                 "- **Mode:** `{}`",
                 ctx.permissions.get_mode(sid).as_str()
             ));
+            lines.push(format!(
+                "- **Smart approve:** `{}`",
+                if ctx.permissions.smart_approve_enabled() {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
 
             match ctx
                 .backend
@@ -1486,16 +1591,13 @@ pub async fn handle_slash_command(
                                 vec!["Pending Sentinel egress approvals for this session:".into()];
                             for item in &matched {
                                 let aid = approval_id_of(item);
-                                let target = item
-                                    .get("url")
-                                    .or_else(|| item.get("domain"))
-                                    .or_else(|| item.get("host"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("(unknown)");
-                                lines.push(format!("- `{aid}`: {target}"));
+                                // Nested-aware title: a nested POST
+                                // sendMessage must not list as a benign
+                                // top-level domain.
+                                lines.push(format!("- `{aid}`: {}", format_approval_title(item)));
                             }
                             lines.push(
-                                "Run `/approve <approval_id> allow_once|allow_session|allow_always|reject_once|reject_always`.".into(),
+                                "Run `/approve <approval_id> allow_once|reject_once|reject_always` (egress allows are one-shot at every tier).".into(),
                             );
                             emit_text(&ctx.sink, sid, lines.join("\n")).await;
                         }
@@ -1583,6 +1685,51 @@ pub async fn handle_slash_command(
             } else {
                 Some(tokens.as_slice())
             };
+            // Skill sync uploads local files to the VM, so it goes through
+            // the same permission gate as workspace sync (smart auto +
+            // logged, ask prompts). Secret-denylisted files inside skill
+            // folders are additionally skipped by the collector itself.
+            let label = if tokens.is_empty() {
+                "all discovered local skills".to_string()
+            } else {
+                format!("local skills: {}", tokens.join(", "))
+            };
+            let mut req = PermissionRequest::new(
+                sid,
+                PermissionAction::WorkspaceSync,
+                format!("Sync {label} to Muse VM (secret files are skipped)"),
+            );
+            req.scope = Some("skills-sync".to_string());
+            req.kind = Some("read".to_string());
+            req.raw_input = Some(json!({
+                "cwd": ctx.cwd.map(|c| c.display().to_string()),
+                "skill_names": tokens.clone(),
+            }));
+            let requester = ctx.sink.permission_requester();
+            let decision = match ctx
+                .permissions
+                .check(req, ctx.cancel.clone(), requester.as_deref())
+                .await
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    emit_text(&ctx.sink, sid, format!("Skill sync failed: {e}")).await;
+                    return SlashOutcome::Handled {
+                        pending_skill: None,
+                    };
+                }
+            };
+            if !decision.allowed {
+                let reason = if decision.cancelled {
+                    "cancelled"
+                } else {
+                    "denied"
+                };
+                emit_text(&ctx.sink, sid, format!("Skill sync {reason}.")).await;
+                return SlashOutcome::Handled {
+                    pending_skill: None,
+                };
+            }
             match ctx.backend.sync_skills(ctx.cwd, names_opt).await {
                 Ok(res) => {
                     let synced = res
@@ -1594,10 +1741,19 @@ pub async fn handle_slash_command(
                         .get("files_uploaded")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    let skipped = res
+                        .get("skipped_secret_files")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let skipped_note = if skipped > 0 {
+                        format!(", {skipped} secret file(s) skipped")
+                    } else {
+                        String::new()
+                    };
                     emit_text(
                         &ctx.sink,
                         sid,
-                        format!("Synced {synced} skills ({files} files uploaded)."),
+                        format!("Synced {synced} skills ({files} files uploaded{skipped_note})."),
                     )
                     .await;
                 }
@@ -1809,8 +1965,11 @@ pub async fn handle_slash_command(
 
             let force = tokens.iter().any(|t| t == "--force");
             let cap = get_auto_push_max_bytes(ctx.backend.env());
-            let scanned = match scan_workspace_files(cwd_path, cap, cap) {
-                Ok(files) => files,
+            // Secret-denylisted files are excluded by the scan itself and
+            // reported by count only — never by name.
+            let scan = match scan_workspace_files_with_report(cwd_path, cap, cap, ctx.backend.env())
+            {
+                Ok(scan) => scan,
                 Err(e) => {
                     emit_text(&ctx.sink, sid, format!("Workspace scan failed: {e}")).await;
                     return SlashOutcome::Handled {
@@ -1818,10 +1977,12 @@ pub async fn handle_slash_command(
                     };
                 }
             };
+            let scanned = scan.files;
+            let skipped_secret_files = scan.skipped_secret_files;
             let total_bytes: u64 = scanned.iter().map(|f| f.size).sum();
             let rel_paths: Vec<String> = scanned.iter().map(|f| f.path.clone()).collect();
             let preview = format_sync_preview(&rel_paths, PUSH_PREVIEW_LIMIT);
-            let preview_text = if preview.is_empty() {
+            let mut preview_text = if preview.is_empty() {
                 "Files to upload:\n  (none)".to_string()
             } else {
                 format!(
@@ -1833,6 +1994,11 @@ pub async fn handle_slash_command(
                         .join("\n")
                 )
             };
+            if skipped_secret_files > 0 {
+                preview_text.push_str(&format!(
+                    "\nSkipped {skipped_secret_files} secret file(s) (denylist; names withheld)."
+                ));
+            }
             let slug = project_slug(cwd_path);
             let dir_name = cwd_path
                 .file_name()
@@ -1850,12 +2016,16 @@ pub async fn handle_slash_command(
             req.content = vec![ToolCallContent::Content(ContentToolCallContent::text(
                 preview_text,
             ))];
+            // Gate classification sees the FULL file list (`file_paths`),
+            // not just the 25-path display preview.
             req.raw_input = Some(json!({
                 "cwd": cwd_path.display().to_string(),
                 "files": scanned.len(),
+                "file_paths": rel_paths,
                 "bytes": total_bytes,
                 "force": force,
                 "preview": preview,
+                "skipped_secret_files": skipped_secret_files,
             }));
 
             let requester = ctx.sink.permission_requester();
@@ -1900,11 +2070,20 @@ pub async fn handle_slash_command(
                         .get("remote_root")
                         .and_then(|v| v.as_str())
                         .unwrap_or("workspace/projects");
+                    let skipped = res
+                        .get("skipped_secret_files")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(skipped_secret_files as u64);
+                    let skipped_note = if skipped > 0 {
+                        format!(", {skipped} secret file(s) skipped")
+                    } else {
+                        String::new()
+                    };
                     emit_text(
                         &ctx.sink,
                         sid,
                         format!(
-                            "Synced workspace to `{remote_root}` ({uploaded} uploaded, {unchanged} unchanged)."
+                            "Synced workspace to `{remote_root}` ({uploaded} uploaded, {unchanged} unchanged{skipped_note})."
                         ),
                     )
                     .await;

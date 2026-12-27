@@ -12,7 +12,7 @@ version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/yodeput/mused"
+repository = "https://github.com/moccalatte/mused"
 description = "Unofficial muse ACP & MCP Server for personal Muse (muse.ai) cloud agents"
 
 [workspace.dependencies]

@@ -19,13 +19,17 @@ use mused_cli::formatters::{
     format_tasks_text, format_threads_text, format_transfer_text, format_update_text,
     format_usage_text, format_wake_text, render_ascii_progress_bar,
 };
+use mused_core::approval::{
+    classify, log_auto_approval, smart_approve_enabled, ApprovalAction, ApprovalInfo, Assessment,
+    Tier,
+};
 use mused_core::{
     discover_local_skills_with_extras, env_bool, get_auto_push_max_bytes, is_syncable_project_dir,
     login_manual, login_via_cdp, logout, push_cwd_to_vm, resolve_paths, scan_workspace_files,
     sync_skills_to_vm, CdpLoginOptions, MuseClient, MusedError, SendOptions, WorkspaceStateStore,
     VERSION,
 };
-use mused_mcp::{serve_mcp, McpServerConfig, McpTransport};
+use mused_mcp::{serve_mcp, McpProfile, McpServerConfig, McpTransport};
 use serde_json::{json, Value};
 
 const EXIT_OK: i32 = 0;
@@ -57,12 +61,18 @@ struct Cli {
     #[arg(long, global = true)]
     no_wake: bool,
 
+    /// Disable smart auto-approve (green/yellow approvals then wait for a
+    /// human; equivalent to MUSED_SMART_APPROVE=0 for this process)
+    #[arg(long = "no-smart-approve", global = true)]
+    no_smart_approve: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum AcpModeArg {
+    Smart,
     Ask,
     #[value(name = "auto_edits")]
     AutoEdits,
@@ -73,6 +83,7 @@ enum AcpModeArg {
 impl AcpModeArg {
     fn as_str(self) -> &'static str {
         match self {
+            AcpModeArg::Smart => "smart",
             AcpModeArg::Ask => "ask",
             AcpModeArg::AutoEdits => "auto_edits",
             AcpModeArg::FullAuto => "full_auto",
@@ -86,6 +97,21 @@ enum McpTransportArg {
     #[value(name = "streamable-http")]
     StreamableHttp,
     Sse,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum McpProfileArg {
+    Delegate,
+    Full,
+}
+
+impl From<McpProfileArg> for McpProfile {
+    fn from(v: McpProfileArg) -> Self {
+        match v {
+            McpProfileArg::Delegate => McpProfile::Delegate,
+            McpProfileArg::Full => McpProfile::Full,
+        }
+    }
 }
 
 impl From<McpTransportArg> for McpTransport {
@@ -193,7 +219,7 @@ enum Commands {
 
     /// Run the ACP v1 server over stdio (Zed, T3 Code, JetBrains, Neovim)
     Acp {
-        /// Default ACP permission mode (default: ask)
+        /// Default ACP permission mode (default: smart)
         #[arg(long, value_enum)]
         mode: Option<AcpModeArg>,
         /// Sign in to Muse via browser or manual cookie import (ACP terminal auth helper)
@@ -227,6 +253,10 @@ enum Commands {
         /// Allow muse_upload/muse_send/muse_download to use any local path
         #[arg(long)]
         allow_any_path: bool,
+        /// Tool profile: delegate (core delegation tools only) or full
+        /// (default: full, or MUSED_MCP_PROFILE)
+        #[arg(long, value_enum)]
+        profile: Option<McpProfileArg>,
     },
 
     /// List, create, rename, pin, archive, or delete Muse threads
@@ -505,12 +535,13 @@ enum PermissionsAction {
     Approve {
         /// Approval ID
         approval_id: String,
-        /// Decision value (default: allow_once)
+        /// Decision value: allow_once (default) or reject_once.
+        /// Session/always/domain scope is rejected for every tier.
         decision: Option<String>,
-        /// Decision value
+        /// Decision value: allow_once or reject_once
         #[arg(long = "decision")]
         decision_flag: Option<String>,
-        /// Optional approval scope
+        /// Approval scope: once only (session/always/domain is rejected)
         #[arg(long)]
         scope: Option<String>,
         /// Optional decision note
@@ -655,6 +686,10 @@ fn main() {
         std::process::exit(EXIT_OK);
     };
 
+    if cli.no_smart_approve {
+        std::env::set_var("MUSED_SMART_APPROVE", "0");
+    }
+
     init_tracing(cli.verbose);
 
     let as_json = cli.json;
@@ -732,10 +767,38 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
         }
         Commands::Doctor => {
             let client = MuseClient::new(None, false, Duration::from_secs(60));
-            let res = client.status(true, true).await;
+            let mut res = client.status(true, true).await;
             client.close().await;
+            // Report the validated env profile: an invalid
+            // MUSED_MCP_PROFILE is an explicit doctor error, never a
+            // silent fallback to "full" (that is only the lenient
+            // embedder behaviour of McpProfile::from_env).
+            let profile_invalid = match McpProfile::from_env_validated() {
+                Ok(profile) => {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("mcp_profile".to_string(), json!(profile.as_str()));
+                    }
+                    false
+                }
+                Err(err) => {
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("mcp_profile".to_string(), Value::Null);
+                        obj.insert("mcp_profile_error".to_string(), json!(err));
+                    }
+                    true
+                }
+            };
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert(
+                    "smart_approve_enabled".to_string(),
+                    json!(smart_approve_enabled()),
+                );
+            }
             emit(&res, &format_doctor_text(&res), as_json);
 
+            if profile_invalid {
+                return Ok(EXIT_ERROR);
+            }
             if res.get("authenticated").and_then(|v| v.as_bool()) != Some(true) {
                 return Ok(EXIT_AUTH);
             }
@@ -957,7 +1020,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                         .ok()
                         .filter(|s| !s.trim().is_empty())
                 })
-                .unwrap_or_else(|| "ask".to_string());
+                .unwrap_or_else(|| "smart".to_string());
             let config = AcpServerConfig {
                 default_mode,
                 no_wake,
@@ -975,7 +1038,12 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             allow_unauthenticated,
             enable_raw,
             allow_any_path,
+            profile,
         } => {
+            let effective_profile = match profile {
+                Some(p) => McpProfile::from(p),
+                None => McpProfile::from_env_validated().map_err(MusedError::Validation)?,
+            };
             let effective_token = token
                 .or_else(|| std::env::var("MUSED_MCP_TOKEN").ok())
                 .map(|t| t.trim().to_string())
@@ -994,6 +1062,7 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                 allow_unauthenticated,
                 enable_raw: effective_raw,
                 allow_any_path: effective_any_path,
+                profile: effective_profile,
                 cwd,
                 download_dir: paths.download_dir,
             };
@@ -1164,12 +1233,40 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
                     scope,
                     note,
                 } => {
-                    let dec = decision_flag
-                        .or(decision)
-                        .unwrap_or_else(|| "allow_once".to_string());
+                    // Scope gate first, before any gateway call: only
+                    // once is accepted, for every tier (red/unknown
+                    // included). Session/always/domain is rejected
+                    // explicitly, never silently downgraded — a standing
+                    // decision could cover future red requests.
+                    let requested = decision_flag.or(decision);
+                    let (gateway_decision, gateway_scope) =
+                        normalize_permissions_decision(requested.as_deref(), scope.as_deref())
+                            .map_err(MusedError::Validation)?;
+                    // Tier from the pending lookup for the audit log;
+                    // not found / lookup failed = unknown.
+                    let (info, assessment) =
+                        cli_manual_approval_assessment(&client, &approval_id).await;
                     let r = client
-                        .permissions_decide(&approval_id, &dec, scope.as_deref(), note.as_deref())
+                        .permissions_decide(
+                            &approval_id,
+                            gateway_decision,
+                            gateway_scope,
+                            note.as_deref(),
+                        )
                         .await?;
+                    // Same approvals.log as auto-approvals, marked manual.
+                    let manual = Assessment {
+                        tier: assessment.tier,
+                        reason: format!(
+                            "manual CLI permissions approve decision={} scope={}; {}",
+                            gateway_decision,
+                            gateway_scope.unwrap_or("once"),
+                            assessment.reason
+                        ),
+                    };
+                    let mut logged_info = info;
+                    logged_info.description = format!("manual: {}", logged_info.description);
+                    log_auto_approval(&client.paths.config_dir, &logged_info, &manual);
                     emit(&r, &format_generic_text(&r), as_json);
                     Ok(EXIT_OK)
                 }
@@ -1439,6 +1536,182 @@ async fn cmd_login(args: LoginArgs, as_json: bool) -> Result<i32, MusedError> {
     }
 }
 
+/// Why broader-than-once scope is never accepted by
+/// `mused permissions approve` (same gate as MCP `muse_approve`).
+const CLI_BROADER_SCOPE_ERROR: &str = "scope \"session\"/\"always\"/\"domain\" is not allowed \
+    via `mused permissions approve`: a standing decision could silently cover future \
+    requests, including red ones the classifier would never prompt for (the gateway's \
+    session-scope semantics are unproven, and a domain can later serve red requests). \
+    Use allow_once/reject_once (scope once) instead. The broader scope was rejected, \
+    not downgraded.";
+
+/// Normalise a CLI `permissions approve` decision/scope onto gateway
+/// vocabulary, enforcing the once-only gate for every tier. Broader
+/// scopes are parsed only so they can be rejected with the explicit
+/// error above, before any gateway call.
+fn normalize_permissions_decision(
+    decision: Option<&str>,
+    scope: Option<&str>,
+) -> Result<(&'static str, Option<&'static str>), String> {
+    let decision = decision
+        .map(|d| d.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "allow_once".to_string());
+    let scope = scope.map(|s| s.trim().to_ascii_lowercase());
+    let broader = matches!(
+        decision.as_str(),
+        "allow_session" | "allow_always" | "reject_always" | "deny_always"
+    ) || matches!(
+        scope.as_deref(),
+        Some("session" | "always" | "domain" | "allow_session" | "allow_always" | "reject_always")
+    );
+    if broader {
+        return Err(CLI_BROADER_SCOPE_ERROR.to_string());
+    }
+    match (decision.as_str(), scope.as_deref()) {
+        ("allow" | "allow_once", None | Some("once" | "allow_once")) => Ok(("allow_once", None)),
+        ("deny" | "reject" | "reject_once" | "deny_once", None | Some("once" | "reject_once")) => {
+            Ok(("reject_once", None))
+        }
+        _ => Err(format!(
+            "Invalid decision/scope: decision={decision:?} scope={scope:?}. \
+             Use allow_once or reject_once with scope once only; \
+             session/always/domain scope is never accepted."
+        )),
+    }
+}
+
+/// Approval items from a gateway payload (array root, or an object
+/// wrapping the list under a known key). Mirrors the MCP watcher shapes.
+fn cli_approval_items(payload: &Value) -> Vec<Value> {
+    if let Some(arr) = payload.as_array() {
+        return arr.iter().filter(|i| i.is_object()).cloned().collect();
+    }
+    if let Some(obj) = payload.as_object() {
+        for key in [
+            "approvals",
+            "pending",
+            "items",
+            "history",
+            "decisions",
+            "results",
+            "data",
+        ] {
+            if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                return arr.iter().filter(|i| i.is_object()).cloned().collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// First non-empty string field among `keys`, searching the item and its
+/// nested detail/request/metadata containers (trace may be a JSON string).
+fn cli_approval_field(item: &Value, keys: &[&str]) -> Option<String> {
+    fn pick(obj: &Value, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    }
+    if let Some(v) = pick(item, keys) {
+        return Some(v);
+    }
+    for container in ["details", "request", "approval", "metadata"] {
+        if let Some(nested) = item.get(container).filter(|v| v.is_object()) {
+            if let Some(v) = pick(nested, keys) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(trace) = item.get("runtime_request_trace") {
+        let parsed;
+        let trace_obj = if trace.is_object() {
+            Some(trace)
+        } else if let Some(s) = trace.as_str() {
+            parsed = serde_json::from_str::<Value>(s).ok();
+            parsed.as_ref().filter(|v| v.is_object())
+        } else {
+            None
+        };
+        if let Some(obj) = trace_obj {
+            if let Some(v) = pick(obj, keys) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Classifier input from a pending Sentinel approval item (egress).
+fn cli_approval_info(item: &Value) -> ApprovalInfo {
+    let method = cli_approval_field(item, &["method", "http_method"]);
+    let domain = cli_approval_field(item, &["domain", "host", "target"]);
+    let url = cli_approval_field(item, &["url", "uri"]).or_else(|| domain.clone());
+    let description = cli_approval_field(
+        item,
+        &["description", "title", "reason", "summary", "message"],
+    )
+    .unwrap_or_else(|| {
+        let target = url.as_deref().unwrap_or("network request");
+        match method.as_deref() {
+            Some(m) => format!("egress {m} {target}"),
+            None => format!("egress {target}"),
+        }
+    });
+    let mut info = ApprovalInfo::new(ApprovalAction::Egress, description);
+    info.tool_name = cli_approval_field(item, &["tool_name", "tool"]);
+    info.command = cli_approval_field(item, &["command", "cmd"]);
+    info.path = cli_approval_field(item, &["path", "file_path"]);
+    info.url = url;
+    info.method = method;
+    info
+}
+
+/// Tier assessment for a manual CLI decision, from the pending list.
+/// Approval not found or lookup failed = unknown tier (the once-only
+/// decision still proceeds as an explicit human action, logged as such).
+async fn cli_manual_approval_assessment(
+    client: &MuseClient,
+    approval_id: &str,
+) -> (ApprovalInfo, Assessment) {
+    let unknown = |reason: &str| {
+        (
+            ApprovalInfo::new(
+                ApprovalAction::Egress,
+                format!("manual CLI permissions approve for approval {approval_id} ({reason})"),
+            ),
+            Assessment {
+                tier: Tier::Unknown,
+                reason: reason.to_string(),
+            },
+        )
+    };
+    match client.permissions_approvals(false).await {
+        Ok(payload) => {
+            let found = cli_approval_items(&payload).into_iter().find(|item| {
+                ["approval_id", "id"].iter().any(|key| {
+                    item.get(*key).is_some_and(|v| {
+                        v.as_str().map(str::trim).is_some_and(|s| s == approval_id)
+                            || *v == approval_id
+                    })
+                })
+            });
+            match found {
+                Some(item) => {
+                    let info = cli_approval_info(&item);
+                    let assessment = classify(&info);
+                    (info, assessment)
+                }
+                None => unknown("approval not found in pending list at decision time"),
+            }
+        }
+        Err(_) => unknown("pending lookup failed before manual decision"),
+    }
+}
+
 fn open_url_in_system_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
@@ -1448,4 +1721,70 @@ fn open_url_in_system_browser(url: &str) {
         .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions_decision_once_only_gate() {
+        // Default and explicit once, allow and deny.
+        assert_eq!(
+            normalize_permissions_decision(None, None),
+            Ok(("allow_once", None))
+        );
+        assert_eq!(
+            normalize_permissions_decision(Some("allow_once"), Some("once")),
+            Ok(("allow_once", None))
+        );
+        assert_eq!(
+            normalize_permissions_decision(Some("allow"), None),
+            Ok(("allow_once", None))
+        );
+        assert_eq!(
+            normalize_permissions_decision(Some("reject_once"), None),
+            Ok(("reject_once", None))
+        );
+        assert_eq!(
+            normalize_permissions_decision(Some("deny"), Some("once")),
+            Ok(("reject_once", None))
+        );
+        // Session/always/domain rejected explicitly in every spelling,
+        // allow and deny alike — never downgraded to once.
+        for (decision, scope) in [
+            (Some("allow_always"), Some("domain")),
+            (Some("allow_always"), None),
+            (Some("allow"), Some("always")),
+            (Some("allow"), Some("domain")),
+            (Some("allow_session"), None),
+            (Some("allow"), Some("session")),
+            (Some("reject_always"), None),
+            (Some("deny"), Some("domain")),
+            (Some("deny"), Some("session")),
+        ] {
+            let err = normalize_permissions_decision(decision, scope)
+                .expect_err("broader scope must be rejected");
+            assert!(err.contains("not allowed"), "{err}");
+            assert!(err.contains("not downgraded"), "{err}");
+        }
+        // Unknown values are an explicit argument error.
+        assert!(normalize_permissions_decision(Some("maybe"), None).is_err());
+        assert!(normalize_permissions_decision(Some("allow"), Some("forever")).is_err());
+    }
+
+    #[test]
+    fn cli_approval_info_classifies_pending_item() {
+        let payload = json!({
+            "approvals": [{
+                "approval_id": "a1", "status": "pending",
+                "details": { "method": "GET", "url": "https://example.com/x" }
+            }]
+        });
+        let items = cli_approval_items(&payload);
+        assert_eq!(items.len(), 1);
+        let info = cli_approval_info(&items[0]);
+        assert_eq!(info.method.as_deref(), Some("GET"));
+        assert_eq!(info.url.as_deref(), Some("https://example.com/x"));
+    }
 }

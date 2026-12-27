@@ -1,7 +1,7 @@
 ﻿# Cross-platform Windows PowerShell installer for mused (PowerShell 5.1 & 7+).
 # Installs the native prebuilt mused.exe binary with SHA-256 verification.
 # Usage:
-#   irm https://raw.githubusercontent.com/yodeput/mused/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/moccalatte/mused/main/install.ps1 | iex
 #   .\install.ps1 -Canary
 #   .\install.ps1 -Version v0.2.0
 #   .\install.ps1 -DryRun
@@ -26,7 +26,7 @@ try {
     # Ignore on runtimes where ServicePointManager is unsupported.
 }
 
-$Repo = "yodeput/mused"
+$Repo = "moccalatte/mused"
 $TargetTriple = "x86_64-pc-windows-msvc"
 $DefaultGitHubApiUrl = "https://api.github.com"
 $DefaultReleasesBaseUrl = "https://github.com/$Repo/releases/download"

@@ -109,6 +109,15 @@ fn session_store_persists_mappings_atomically_at_0600() {
 async fn mode_policies_apply_correctly_across_ask_auto_edits_and_full_auto() {
     let gate = PermissionGate::new(Some(AcpMode::Ask), None);
 
+    // smart is settable; its auto-approval is classification-dependent, so
+    // mode policy alone never auto-approves
+    gate.set_mode("s0", "smart").unwrap();
+    assert_eq!(gate.get_mode("s0"), AcpMode::Smart);
+    assert!(!gate.is_auto_approved("s0", PermissionAction::WorkspaceSync));
+    assert!(!gate.is_auto_approved("s0", PermissionAction::LocalEdit));
+    assert!(!gate.is_auto_approved("s0", PermissionAction::McpTool));
+    assert!(!gate.is_auto_approved("s0", PermissionAction::MuseEgress));
+
     // ask: nothing auto-approved
     assert!(!gate.is_auto_approved("s1", PermissionAction::WorkspaceSync));
     assert!(!gate.is_auto_approved("s1", PermissionAction::LocalEdit));
@@ -205,9 +214,14 @@ async fn unknown_permission_option_id_fails_closed_and_dotted_mcp_server_scope_u
 #[tokio::test]
 async fn muse_egress_is_never_auto_approved_or_locally_cached() {
     let gate = PermissionGate::new(Some(AcpMode::FullAuto), None);
-    let requester = MockRequester::new(RequestPermissionResult::selected("allow_always"));
+    let requester = MockRequester::new(RequestPermissionResult::selected("allow_once"));
 
-    let mut req1 = PermissionRequest::new("s1", PermissionAction::MuseEgress, "Approve egress");
+    let mut req1 = PermissionRequest::new(
+        "s1",
+        PermissionAction::MuseEgress,
+        "Approve Muse egress: GET https://example.com/data",
+    );
+    req1.raw_input = Some(json!({ "method": "GET", "url": "https://example.com/data" }));
     req1.scope = Some("egress:example.com".to_string());
     let d1 = gate
         .check(req1, CancellationToken::new(), Some(&requester))
@@ -219,7 +233,12 @@ async fn muse_egress_is_never_auto_approved_or_locally_cached() {
     assert_eq!(requester.call_count(), 1);
 
     // Second check with same scope MUST prompt again (never locally cached)
-    let mut req2 = PermissionRequest::new("s1", PermissionAction::MuseEgress, "Approve egress");
+    let mut req2 = PermissionRequest::new(
+        "s1",
+        PermissionAction::MuseEgress,
+        "Approve Muse egress: GET https://example.com/data",
+    );
+    req2.raw_input = Some(json!({ "method": "GET", "url": "https://example.com/data" }));
     req2.scope = Some("egress:example.com".to_string());
     let d2 = gate
         .check(req2, CancellationToken::new(), Some(&requester))
@@ -228,6 +247,22 @@ async fn muse_egress_is_never_auto_approved_or_locally_cached() {
     assert!(d2.allowed);
     assert!(!d2.from_cache);
     assert_eq!(requester.call_count(), 2);
+
+    // allow_session is revoked: it is not among the offered options, so
+    // a client answering it anyway fails closed instead of granting a
+    // session-scoped egress allow.
+    let session_requester = MockRequester::new(RequestPermissionResult::selected("allow_session"));
+    let mut req3 = PermissionRequest::new(
+        "s1",
+        PermissionAction::MuseEgress,
+        "Approve Muse egress: GET https://example.com/data",
+    );
+    req3.raw_input = Some(json!({ "method": "GET", "url": "https://example.com/data" }));
+    let d3 = gate
+        .check(req3, CancellationToken::new(), Some(&session_requester))
+        .await
+        .unwrap();
+    assert!(!d3.allowed, "revoked allow_session must fail closed");
 }
 
 #[tokio::test]

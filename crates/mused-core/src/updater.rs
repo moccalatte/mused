@@ -21,9 +21,15 @@ use tempfile::TempDir;
 use crate::error::MusedError;
 use crate::{TARGET_TRIPLE, VERSION};
 
-pub const GITHUB_REPO: &str = "yodeput/mused";
-pub const GITHUB_API_BASE: &str = "https://api.github.com/repos/yodeput/mused";
-pub const GITHUB_REPO_URL: &str = "https://github.com/yodeput/mused";
+/// Default release repository for this fork. There is deliberately no
+/// environment override for the repository itself: the self-updater only
+/// ever pulls releases (and their `SHA256SUMS.txt`) from here. The
+/// installers additionally honour `MUSED_GITHUB_API_URL` /
+/// `MUSED_RELEASES_BASE_URL` base-URL overrides; `api_base_override` below
+/// exists for tests only.
+pub const GITHUB_REPO: &str = "moccalatte/mused";
+pub const GITHUB_API_BASE: &str = "https://api.github.com/repos/moccalatte/mused";
+pub const GITHUB_REPO_URL: &str = "https://github.com/moccalatte/mused";
 
 pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 

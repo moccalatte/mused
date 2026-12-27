@@ -1,4 +1,8 @@
 //! Local `SKILL.md` discovery and synchronization to the Muse VM (`workspace/custom-skills/`).
+//!
+//! Secret-denylisted files inside a skill folder (`.env`, `*.pem`,
+//! credentials, ...) are never uploaded unless the operator explicitly sets
+//! `MUSED_ALLOW_SECRET_READ=1`; skipped secrets are counted, never named.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -10,6 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::approval::is_secret_path;
 use crate::config::{env_bool, env_int, home_from_env, resolve_paths, EnvMap};
 use crate::error::MusedError;
 use crate::gateway::Gateway;
@@ -510,12 +515,22 @@ fn safe_skill_slug(name: &str) -> String {
     }
 }
 
-fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
+/// Collect uploadable files under a skill folder. Secret-denylisted files
+/// (checked on the skill-relative path, and on symlink targets) are skipped
+/// and counted unless `allow_secret`; their names are never returned.
+fn collect_skill_files(skill_dir: &Path, allow_secret: bool) -> (Vec<(String, PathBuf)>, usize) {
     let Ok(root) = skill_dir.canonicalize() else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let mut out = Vec::new();
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let mut skipped_secret_files = 0usize;
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        allow_secret: bool,
+        out: &mut Vec<(String, PathBuf)>,
+        skipped_secret_files: &mut usize,
+    ) {
         let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
@@ -528,6 +543,7 @@ fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
             if name == ".DS_Store" {
                 continue;
             }
+            let mut symlink_target_rel: Option<PathBuf> = None;
             if p.is_symlink() {
                 let Ok(resolved) = p.canonicalize() else {
                     continue;
@@ -535,32 +551,47 @@ fn collect_skill_files(skill_dir: &Path) -> Vec<(String, PathBuf)> {
                 if !resolved.starts_with(root) {
                     continue;
                 }
+                symlink_target_rel = resolved.strip_prefix(root).ok().map(Path::to_path_buf);
             }
             if p.is_dir() {
                 if name.starts_with('.') || should_skip_dir(name) {
                     continue;
                 }
-                walk(root, &p, out);
+                walk(root, &p, allow_secret, out, skipped_secret_files);
             } else if p.is_file() {
+                let Ok(rel) = p.strip_prefix(root) else {
+                    continue;
+                };
+                if !allow_secret
+                    && (is_secret_path(rel)
+                        || symlink_target_rel.as_deref().is_some_and(is_secret_path))
+                {
+                    *skipped_secret_files += 1;
+                    continue;
+                }
                 let Ok(meta) = fs::metadata(&p) else {
                     continue;
                 };
                 if meta.len() > MAX_SKILL_FILE_BYTES {
                     continue;
                 }
-                if let Ok(rel) = p.strip_prefix(root) {
-                    let rel_posix = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    out.push((rel_posix, p));
-                }
+                let rel_posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((rel_posix, p));
             }
         }
     }
-    walk(&root, &root, &mut out);
-    out
+    walk(
+        &root,
+        &root,
+        allow_secret,
+        &mut out,
+        &mut skipped_secret_files,
+    );
+    (out, skipped_secret_files)
 }
 
 /// Upload local skill folders (`SKILL.md` and companion files) to `workspace/custom-skills/`.
@@ -599,16 +630,24 @@ pub async fn sync_skills_to_vm(
         selected = discovered;
     }
 
+    let allow_secret = env_bool("MUSED_ALLOW_SECRET_READ", false, env);
     let mut synced = Vec::new();
     let mut errors = Vec::new();
     let mut files_uploaded = 0usize;
     let mut bytes_uploaded = 0usize;
+    let mut skipped_secret_files = 0usize;
 
     for skill in selected {
         let slug = safe_skill_slug(&skill.name);
-        let files = collect_skill_files(&skill.dir);
+        let (files, skipped) = collect_skill_files(&skill.dir, allow_secret);
+        skipped_secret_files += skipped;
         let mut skill_ok = true;
         for (rel_posix, local_file) in files {
+            // Defense in depth: collect already denylists secrets.
+            if !allow_secret && is_secret_path(Path::new(&rel_posix)) {
+                skipped_secret_files += 1;
+                continue;
+            }
             let remote_path = format!("{REMOTE_SKILLS_ROOT}/{slug}/{rel_posix}");
             match fs::read(&local_file) {
                 Ok(raw) => {
@@ -660,8 +699,38 @@ pub async fn sync_skills_to_vm(
         "synced": synced,
         "missing": missing,
         "files_uploaded": files_uploaded,
+        "skipped_secret_files": skipped_secret_files,
         "bytes_uploaded": bytes_uploaded,
         "errors": errors,
         "remote_root": REMOTE_SKILLS_ROOT,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_skill_files_skips_secrets_and_counts_without_naming() {
+        // Regression (C1): a `.env` / key inside a skill folder must never
+        // be collected for upload.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("SKILL.md"), "# skill").unwrap();
+        fs::write(root.join(".env"), "API_KEY=x").unwrap();
+        fs::write(root.join("credentials.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("scripts").join("run.sh"), "echo hi").unwrap();
+        fs::write(root.join("scripts").join("cert.pem"), "secret").unwrap();
+
+        let (files, skipped) = collect_skill_files(root, false);
+        let rels: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, vec!["SKILL.md", "scripts/run.sh"]);
+        assert_eq!(skipped, 3);
+
+        // Explicit operator opt-in collects everything again.
+        let (files, skipped) = collect_skill_files(root, true);
+        assert_eq!(files.len(), 5);
+        assert_eq!(skipped, 0);
+    }
 }

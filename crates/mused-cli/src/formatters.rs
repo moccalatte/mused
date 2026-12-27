@@ -451,6 +451,30 @@ pub fn format_doctor_text(data: &Value) -> String {
         rows.push(("Usage", format!("unavailable ({uerr})")));
     }
 
+    if let Some(enabled) = data.get("smart_approve_enabled").and_then(|v| v.as_bool()) {
+        rows.push((
+            "Smart approve",
+            if enabled {
+                "on (green/yellow auto, red/unknown ask)".to_string()
+            } else {
+                "off".to_string()
+            },
+        ));
+    }
+    if let Some(err) = data
+        .get("mcp_profile_error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        rows.push(("MCP profile", format!("INVALID ({err})")));
+    } else if let Some(profile) = data
+        .get("mcp_profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        rows.push(("MCP profile", profile.to_string()));
+    }
+
     format_kv(&rows)
 }
 

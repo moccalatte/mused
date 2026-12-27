@@ -2574,7 +2574,10 @@ impl SessionMcpBridge {
             })
             .map(|s| s.name().to_string());
 
-        let yield_to_external = if desktop_auto_yield && !desktop_explicitly_forced {
+        // Desktop tools are off by default, so `MUSED_DESKTOP_TOOLS=1` is a
+        // plain opt-in (not a force-both override): auto-yield still applies
+        // when requested. Force both with `MUSED_DESKTOP_AUTO_YIELD=0`.
+        let yield_to_external = if desktop_auto_yield {
             external_computer_use_name.clone()
         } else if !desktop_explicitly_forced {
             external_desktop_name.clone()
@@ -2604,7 +2607,7 @@ impl SessionMcpBridge {
                 if let Some(ref ext_srv) = yield_to_external {
                     if desktop_auto_yield {
                         let msg = format!(
-                            "Built-in `desktop` tools yielded to external `{ext_srv}` server (MUSED_DESKTOP_AUTO_YIELD=1; set MUSED_DESKTOP_TOOLS=1 to force both)."
+                            "Built-in `desktop` tools yielded to external `{ext_srv}` server (MUSED_DESKTOP_AUTO_YIELD=1; set MUSED_DESKTOP_AUTO_YIELD=0 to force both)."
                         );
                         tracing::info!("{msg}");
                         diagnostics.push(msg);

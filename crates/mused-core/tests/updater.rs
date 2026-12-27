@@ -135,7 +135,7 @@ async fn run_update_downloads_verifies_and_atomically_replaces_binary_with_progr
                     }
                     let body = json!({
                         "tag_name": "v9.9.9",
-                        "html_url": "https://github.com/yodeput/mused/releases/tag/v9.9.9",
+                        "html_url": "https://github.com/moccalatte/mused/releases/tag/v9.9.9",
                         "assets": [
                             { "name": aname, "browser_download_url": format!("{base_url}/dl/{aname}") },
                             { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base_url}/dl/SHA256SUMS.txt") }

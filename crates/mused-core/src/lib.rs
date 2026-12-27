@@ -2,6 +2,7 @@
 //! streaming media/widget filters, workspace sync, projects, skills, and self-updater.
 
 pub mod activity;
+pub mod approval;
 pub mod auth;
 pub mod client;
 pub mod config;
@@ -26,6 +27,10 @@ pub use activity::{
     build_activity_snapshot, extract_activity_jobs, extract_activity_subagents,
     extract_activity_threads, extract_vm_activity, ActivityJob, ActivitySnapshot, ActivitySubagent,
     ActivityThread, BudgetClass, VmActivitySummary,
+};
+pub use approval::{
+    classify, is_secret_path, log_auto_approval, redact_summary, smart_approve_enabled,
+    smart_approve_enabled_from, ApprovalAction, ApprovalInfo, Assessment, Tier, SMART_APPROVE_ENV,
 };
 pub use auth::{
     check_cookies_valid, connect_gateway, discover_chromium_browser, discover_running_cdp,

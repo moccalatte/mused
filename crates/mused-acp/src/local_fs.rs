@@ -3,8 +3,12 @@
 //! All operations strictly confine paths to the active session's resolved `cwd`
 //! (rejecting path traversal, outside absolute paths, Windows drive-relative paths,
 //! NUL bytes, and existing/dangling/directory symlinks escaping `cwd` before any I/O
-//! or permission prompt). By design, this module enforces ZERO filename secret denylist
-//! so dotfiles such as `.env` inside `cwd` remain readable and editable.
+//! or permission prompt). Read paths (`read_file`, `list_files`/`glob`, `grep`,
+//! `read_skill` sub-files) additionally enforce the secret denylist
+//! (`mused_core::approval::is_secret_path`): secret files such as `.env` are
+//! refused/hidden/skipped unless `MUSED_ALLOW_SECRET_READ=1`. Mutations of
+//! secret files stay possible only through the permission gate, where they
+//! classify red and always prompt.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -21,7 +25,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use mused_core::config::EnvMap;
+use mused_core::approval::is_secret_path;
+use mused_core::config::{env_bool, EnvMap};
 use mused_core::workspace::{is_sensitive_root, WorkspaceStateStore, DEFAULT_EXCLUDED_DIRS};
 use mused_core::MusedError;
 
@@ -839,7 +844,8 @@ impl ConfinedWorkspaceFS {
     ///
     /// Rejects empty paths, NUL bytes, `..` traversal, outside absolute paths, Windows
     /// drive-relative paths (`C:foo`), and existing/dangling/directory symlinks escaping `cwd`.
-    /// Intentionally enforces ZERO filename secret denylist so `.env` etc. are allowed.
+    /// Confinement only: read operations additionally enforce the secret denylist
+    /// (see `guard_secret_read`), and mutations go through the permission gate.
     pub fn resolve_confined_path(&self, raw_path: &str) -> Result<PathBuf, MusedError> {
         if raw_path.contains('\0') {
             return Err(MusedError::Validation(
@@ -888,6 +894,29 @@ impl ConfinedWorkspaceFS {
         Ok(resolved)
     }
 
+    /// `true` only when the operator explicitly opted in via
+    /// `MUSED_ALLOW_SECRET_READ=1|true|on|yes`.
+    fn allow_secret_read(&self) -> bool {
+        env_bool("MUSED_ALLOW_SECRET_READ", false, self.env.as_ref())
+    }
+
+    /// Refuse read access to a secret-denylisted path (checked on the
+    /// workspace-relative path so parent directories outside `cwd` cannot
+    /// false-positive) unless `MUSED_ALLOW_SECRET_READ=1`.
+    fn guard_secret_read(&self, resolved: &Path) -> Result<(), MusedError> {
+        if self.allow_secret_read() {
+            return Ok(());
+        }
+        let rel = self.display_path(resolved);
+        if is_secret_path(Path::new(&rel)) {
+            return Err(MusedError::Validation(format!(
+                "Refusing to read secret path {rel}: matches the secret denylist \
+                 (set MUSED_ALLOW_SECRET_READ=1 to override)"
+            )));
+        }
+        Ok(())
+    }
+
     fn display_path(&self, resolved: &Path) -> String {
         let rel = resolved
             .strip_prefix(&self.cwd)
@@ -910,7 +939,7 @@ impl ConfinedWorkspaceFS {
         vec![
             json!({
                 "name": "workspace.read_file",
-                "description": "Read a UTF-8 text file inside the active session workspace directory (cwd). Supports 1-based line slicing via `line`+`limit` OR `start_line`+`end_line` (inclusive) to read large files in chunks.",
+                "description": "Read a UTF-8 text file inside the active session workspace directory (cwd). Secret-denylisted paths (e.g. .env, *.pem, id_rsa*) are refused. Supports 1-based line slicing via `line`+`limit` OR `start_line`+`end_line` (inclusive) to read large files in chunks.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -977,7 +1006,7 @@ impl ConfinedWorkspaceFS {
             }),
             json!({
                 "name": "workspace.list_files",
-                "description": "List files and directories inside the active session workspace directory (cwd), optionally filtered by subdirectory or glob pattern.",
+                "description": "List files and directories inside the active session workspace directory (cwd), optionally filtered by subdirectory or glob pattern. Secret-denylisted entries (e.g. .env) are hidden.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -991,7 +1020,7 @@ impl ConfinedWorkspaceFS {
             }),
             json!({
                 "name": "workspace.glob",
-                "description": "Find files inside the active session workspace directory (cwd) matching a glob pattern (supports `*`, `?`, and `**`, e.g. `src/**/*.py`, `**/*.rs`).",
+                "description": "Find files inside the active session workspace directory (cwd) matching a glob pattern (supports `*`, `?`, and `**`, e.g. `src/**/*.py`, `**/*.rs`). Secret-denylisted entries (e.g. .env) are hidden.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1004,7 +1033,7 @@ impl ConfinedWorkspaceFS {
             }),
             json!({
                 "name": "workspace.grep",
-                "description": "Search text or regex patterns across UTF-8 files inside the active session workspace directory (cwd), returning `path:line: content` matches.",
+                "description": "Search text or regex patterns across UTF-8 files inside the active session workspace directory (cwd), returning `path:line: content` matches. Secret-denylisted files (e.g. .env) are never scanned.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1094,6 +1123,24 @@ impl ConfinedWorkspaceFS {
             )));
         };
         if let Some(sub) = sub_path.map(str::trim).filter(|s| !s.is_empty()) {
+            // Traversal is reported as traversal even when the target name
+            // also matches the secret denylist (e.g. `../../../secret.txt`).
+            let sub_path_obj = Path::new(sub);
+            if sub_path_obj.is_absolute()
+                || sub_path_obj
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(MusedError::Validation(format!(
+                    "path traversal outside skill directory: {sub}"
+                )));
+            }
+            if !self.allow_secret_read() && is_secret_path(Path::new(sub)) {
+                return Err(MusedError::Validation(format!(
+                    "Refusing to read secret path {sub}: matches the secret denylist \
+                     (set MUSED_ALLOW_SECRET_READ=1 to override)"
+                )));
+            }
             let raw = mused_core::skills::read_skill_subfile(skill, sub)?;
             return Ok(format!(
                 "[Skill: {} ({}) — {}]\n{}",
@@ -1949,6 +1996,17 @@ impl ConfinedWorkspaceFS {
         limit: Option<usize>,
     ) -> Result<String, MusedError> {
         let resolved = self.resolve_confined_path(path)?;
+        self.guard_secret_read(&resolved)?;
+        if !self.allow_secret_read()
+            && !Path::new(path.trim()).is_absolute()
+            && is_secret_path(Path::new(path.trim()))
+        {
+            return Err(MusedError::Validation(format!(
+                "Refusing to read secret path {}: matches the secret denylist \
+                 (set MUSED_ALLOW_SECRET_READ=1 to override)",
+                path.trim()
+            )));
+        }
         self.read_text_internal(&resolved, line, limit).await
     }
 
@@ -2358,6 +2416,14 @@ impl ConfinedWorkspaceFS {
             }
 
             if norm_matches.is_empty() {
+                // Never echo secret file content back in an error before the
+                // permission gate has run.
+                if !self.allow_secret_read() && is_secret_path(Path::new(&rel_display)) {
+                    return Err(MusedError::Validation(format!(
+                        "old_text not found in {rel_display} (secret-denylisted path; \
+                         content preview suppressed)"
+                    )));
+                }
                 return Err(MusedError::Validation(format_closest_region_error(
                     &rel_display,
                     &file_lines,
@@ -2609,6 +2675,7 @@ impl ConfinedWorkspaceFS {
     ) -> Result<String, MusedError> {
         let raw_target = if path.trim().is_empty() { "." } else { path };
         let resolved = self.resolve_confined_path(raw_target)?;
+        self.guard_secret_read(&resolved)?;
         if !resolved.exists() {
             return Err(MusedError::Validation(format!(
                 "Directory not found: {}",
@@ -2623,6 +2690,7 @@ impl ConfinedWorkspaceFS {
         }
 
         let cwd = self.cwd.clone();
+        let allow_secret = self.allow_secret_read();
         let pat = pattern.map(str::to_string);
         let entries = tokio::task::spawn_blocking(move || -> Vec<String> {
             let mut out = Vec::new();
@@ -2646,6 +2714,13 @@ impl ConfinedWorkspaceFS {
                     for child in children {
                         if !confined(&child) {
                             continue;
+                        }
+                        if !allow_secret {
+                            if let Ok(rel) = child.strip_prefix(&cwd) {
+                                if is_secret_path(rel) {
+                                    continue;
+                                }
+                            }
                         }
                         let is_dir = child.is_dir();
                         let name = child
@@ -2680,6 +2755,13 @@ impl ConfinedWorkspaceFS {
                     for child in children {
                         if !confined(&child) {
                             continue;
+                        }
+                        if !allow_secret {
+                            if let Ok(rel) = child.strip_prefix(&cwd) {
+                                if is_secret_path(rel) {
+                                    continue;
+                                }
+                            }
                         }
                         let name = child
                             .file_name()
@@ -2885,6 +2967,7 @@ impl ConfinedWorkspaceFS {
         max_results: usize,
     ) -> Result<String, MusedError> {
         let target = self.resolve_confined_path(path)?;
+        self.guard_secret_read(&target)?;
         if !target.exists() {
             return Err(MusedError::Validation(format!(
                 "Path not found: {}",
@@ -2902,6 +2985,7 @@ impl ConfinedWorkspaceFS {
             .map_err(|e| MusedError::Validation(format!("Invalid grep pattern: {e}")))?;
 
         let cwd = self.cwd.clone();
+        let allow_secret = self.allow_secret_read();
         let glob_owned = file_glob.map(str::to_string);
         let cap = max_results.max(1);
         let ctx = context_lines.min(10);
@@ -2925,6 +3009,13 @@ impl ConfinedWorkspaceFS {
                             }
                         } else {
                             continue;
+                        }
+                        if !allow_secret {
+                            if let Ok(rel) = child.strip_prefix(&cwd) {
+                                if is_secret_path(rel) {
+                                    continue;
+                                }
+                            }
                         }
                         let name = child
                             .file_name()
@@ -2962,6 +3053,13 @@ impl ConfinedWorkspaceFS {
             let mut hit_cap = false;
 
             'outer: for file in files {
+                if !allow_secret {
+                    if let Ok(rel) = file.strip_prefix(&cwd) {
+                        if is_secret_path(rel) {
+                            continue;
+                        }
+                    }
+                }
                 let Ok(meta) = fs::metadata(&file) else {
                     continue;
                 };

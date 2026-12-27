@@ -427,14 +427,14 @@ async fn initialize_advertises_all_standard_and_unstable_acp_methods_and_modes()
         .await
         .unwrap();
 
-    assert_eq!(new_res.modes.current_mode_id, "ask");
+    assert_eq!(new_res.modes.current_mode_id, "smart");
     let mode_ids: Vec<&str> = new_res
         .modes
         .available_modes
         .iter()
         .map(|m| m.id.as_str())
         .collect();
-    assert_eq!(mode_ids, vec!["ask", "auto_edits", "full_auto"]);
+    assert_eq!(mode_ids, vec!["smart", "ask", "auto_edits", "full_auto"]);
     assert!(new_res
         .config_options
         .iter()

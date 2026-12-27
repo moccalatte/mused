@@ -146,7 +146,7 @@ async fn handle_release_latest(
         .recorded_auth
         .lock()
         .unwrap()
-        .push(("/repos/yodeput/mused/releases/latest".to_string(), auth));
+        .push(("/repos/moccalatte/mused/releases/latest".to_string(), auth));
 
     let ver = env!("CARGO_PKG_VERSION");
     let payload = json!({
@@ -228,7 +228,7 @@ async fn spawn_mock_release_server(
     let sums_route = format!("/download/v{ver}/SHA256SUMS.txt");
     let app = Router::new()
         .route(
-            "/repos/yodeput/mused/releases/latest",
+            "/repos/moccalatte/mused/releases/latest",
             get(handle_release_latest),
         )
         .route(&sums_route, get(handle_sums))

@@ -1,4 +1,9 @@
 //! Newline-delimited JSON-RPC 2.0 MCP stdio transport (100% stdout purity).
+//!
+//! Requests are handled sequentially; long-running handlers that need
+//! concurrency (the smart-approve watcher inside `muse_send` /
+//! `muse_wait_reply`) spawn their own task internally and join it before
+//! returning, so stdout framing here stays strictly one response per line.
 
 use std::sync::Arc;
 

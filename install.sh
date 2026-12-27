@@ -2,13 +2,13 @@
 # Cross-platform POSIX installer for mused (Linux / macOS).
 # Installs the native prebuilt mused binary with SHA-256 verification.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --canary
-#   curl -fsSL https://raw.githubusercontent.com/yodeput/mused/main/install.sh | sh -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/moccalatte/mused/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/moccalatte/mused/main/install.sh | sh -s -- --canary
+#   curl -fsSL https://raw.githubusercontent.com/moccalatte/mused/main/install.sh | sh -s -- --version v0.2.0
 
 set -eu
 
-REPO="yodeput/mused"
+REPO="moccalatte/mused"
 DEFAULT_GITHUB_API_URL="https://api.github.com"
 DEFAULT_RELEASES_BASE_URL="https://github.com/${REPO}/releases/download"
 USER_AGENT="mused-installer"

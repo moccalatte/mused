@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import __version__
 
-DEFAULT_RELEASES_BASE_URL = "https://github.com/yodeput/mused/releases/download"
+DEFAULT_RELEASES_BASE_URL = "https://github.com/moccalatte/mused/releases/download"
 USER_AGENT = f"mused-migration-bridge/{__version__}"
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 

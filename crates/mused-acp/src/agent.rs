@@ -37,8 +37,8 @@ use crate::local_fs::{
 };
 use crate::mcp_bridge::{McpCallRequest, SessionMcpBridge, ToolCallResult};
 use crate::permissions::{
-    mcp_scope, PermissionAction, PermissionGate, PermissionRequest, PermissionRequestError,
-    PermissionRequester,
+    mcp_scope, read_only_auto_allow, PermissionAction, PermissionGate, PermissionRequest,
+    PermissionRequestError, PermissionRequester,
 };
 use crate::protocol::{
     error_codes, AgentAuthCapabilities, AgentCapabilities, AuthAccount, AuthStatusResult,
@@ -479,7 +479,9 @@ impl MuseACPAgent {
         let env = backend.env();
         let session_store = SessionStore::new(paths.sessions_file.clone());
         let workspace_store = WorkspaceStateStore::new(paths.workspaces_file.clone());
-        let permissions = Arc::new(PermissionGate::new(default_mode, env));
+        let permissions = Arc::new(
+            PermissionGate::new(default_mode, env).with_config_dir(paths.config_dir.clone()),
+        );
 
         Self {
             backend,
@@ -2367,13 +2369,41 @@ impl MuseACPAgent {
                     .await;
 
                 // Observation-only tools (`readOnlyHint: true`, e.g. screenshots / window lists /
-                // doctor) auto-approve under `auto_edits` & `full_auto` so users are not spammed
-                // with prompts on read-only observation while mutating clicks/typing stay gated.
-                let auto_allow_read = is_read_only
-                    && matches!(
-                        self.permissions.get_mode(session_id),
-                        AcpMode::AutoEdits | AcpMode::FullAuto
+                // doctor) auto-approve under `smart`, `auto_edits` & `full_auto` so users are
+                // not spammed with prompts on read-only observation while mutating
+                // clicks/typing stay gated. Only positively classified green/yellow
+                // reads bypass: red reads (clipboard, secrets) and UNKNOWN reads
+                // prompt in every mode — an external MCP server can lie about
+                // `readOnlyHint` — and the smart kill switch stops the bypass
+                // in every mode. Every bypass is logged to approvals.log.
+                let mode = self.permissions.get_mode(session_id);
+                let auto_allow_read = if is_read_only {
+                    let mut probe = PermissionRequest::new(
+                        session_id,
+                        PermissionAction::McpTool,
+                        title.clone(),
                     );
+                    probe.tool_name = Some(programmatic_name.clone());
+                    probe.kind = Some(tool_kind.to_string());
+                    probe.locations = locations.clone();
+                    probe.raw_input = Some(call.arguments.clone());
+                    let (info, assessment) = self.permissions.classify_request(&probe);
+                    let allowed = read_only_auto_allow(
+                        assessment.tier,
+                        mode,
+                        self.permissions.smart_approve_enabled(),
+                    );
+                    if allowed {
+                        self.permissions.log_auto(
+                            &info,
+                            &assessment,
+                            &format!("read_only:{}", mode.as_str()),
+                        );
+                    }
+                    allowed
+                } else {
+                    false
+                };
                 if auto_allow_read {
                     planned.push(PlannedCall::Run {
                         tc_id,
@@ -4454,7 +4484,7 @@ pub async fn run_acp_stdio(
     let transport = StdioAcpTransport::new();
     let sink: Arc<dyn AcpClientSink> = Arc::new(StdioSinkWrapper(Arc::clone(&transport)));
     let backend: Arc<dyn MuseBackend> = Arc::new(MuseClientBackend::new(client, config.no_wake));
-    let default_mode = AcpMode::normalize(Some(&config.default_mode), AcpMode::Ask);
+    let default_mode = AcpMode::normalize(Some(&config.default_mode), AcpMode::Smart);
     let agent = Arc::new(
         MuseACPAgent::new(backend, sink, Some(default_mode))
             .with_append_prompt(config.append_prompt),

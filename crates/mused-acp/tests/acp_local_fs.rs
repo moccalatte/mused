@@ -176,28 +176,37 @@ fn resolve_confined_path_blocks_traversal_absolute_nul_and_escaping_or_dangling_
 }
 
 #[tokio::test]
-async fn allows_dotfiles_like_env_without_filename_secret_denylist() {
+async fn secret_dotfiles_like_env_are_denylisted_for_reads_and_prompt_for_edits() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("project");
     fs::create_dir_all(&ws).unwrap();
     fs::write(ws.join(".env"), "API_KEY=local_dev\n").unwrap();
+    fs::write(ws.join("notes.txt"), "API_KEY is documented here\n").unwrap();
 
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    env.insert(
+        "MUSED_CONFIG_DIR".into(),
+        tmp.path().join("cfg").display().to_string(),
+    );
     let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    let perm_req = Arc::new(RecordingPermissionRequester::new(
+        RequestPermissionResult::selected("allow_once"),
+    ));
     let wfs = ConfinedWorkspaceFS::new(
         "s1",
         ws.clone(),
         Some(&env),
         ClientFsCaps::default(),
         None,
-        None,
+        Some(perm_req.clone() as Arc<dyn PermissionRequester>),
         gate,
         None,
     )
     .unwrap();
 
-    let (content, _) = wfs
+    // read_file refuses secret paths with a clear error
+    let read_err = wfs
         .call_tool(
             "workspace.read_file",
             &json!({ "path": ".env" }),
@@ -205,16 +214,13 @@ async fn allows_dotfiles_like_env_without_filename_secret_denylist() {
             CancellationToken::new(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        content.starts_with("API_KEY=local_dev\n"),
-        "unexpected content: {content}"
-    );
-    assert!(
-        content.contains("[file_hash: "),
-        "read_file must include [file_hash: ...]: {content}"
+        read_err.to_string().contains("secret"),
+        "read .env must be refused as secret: {read_err}"
     );
 
+    // list_files hides secret entries
     let (listed, _) = wfs
         .call_tool(
             "workspace.list_files",
@@ -224,8 +230,30 @@ async fn allows_dotfiles_like_env_without_filename_secret_denylist() {
         )
         .await
         .unwrap();
-    assert!(listed.contains(".env"), "list_files must include .env");
+    assert!(listed.contains("notes.txt"), "list: {listed}");
+    assert!(
+        !listed.contains(".env"),
+        "list_files must hide .env: {listed}"
+    );
 
+    // grep never scans secret files (no content leak), normal files still match
+    let (grepped, _) = wfs
+        .call_tool(
+            "workspace.grep",
+            &json!({ "pattern": "API_KEY", "path": "." }),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(grepped.contains("notes.txt"), "grep: {grepped}");
+    assert!(
+        !grepped.contains("local_dev"),
+        "grep must not leak .env content: {grepped}"
+    );
+
+    // Editing .env classifies red: prompts even in full_auto, then proceeds
+    // on explicit allow_once.
     let (edit_msg, diff) = wfs
         .call_tool(
             "workspace.edit_file",
@@ -237,6 +265,11 @@ async fn allows_dotfiles_like_env_without_filename_secret_denylist() {
         .unwrap();
     assert!(edit_msg.contains("Edited .env"));
     assert!(diff.is_some());
+    assert_eq!(
+        perm_req.requests.lock().await.len(),
+        1,
+        "red edit must prompt exactly once even in full_auto"
+    );
     assert_eq!(
         fs::read_to_string(ws.join(".env")).unwrap(),
         "API_KEY=updated_dev\n"
@@ -488,14 +521,22 @@ async fn standard_acp_tools_grep_glob_move_delete_and_short_aliases_work_confine
 
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), tmp.path().join("home").display().to_string());
+    env.insert(
+        "MUSED_CONFIG_DIR".into(),
+        tmp.path().join("cfg").display().to_string(),
+    );
     let gate = Arc::new(PermissionGate::new(Some(AcpMode::FullAuto), Some(&env)));
+    // Deletion is red-tier and prompts even in full_auto.
+    let perm_req = Arc::new(RecordingPermissionRequester::new(
+        RequestPermissionResult::selected("allow_once"),
+    ));
     let wfs = ConfinedWorkspaceFS::new(
         "s1",
         ws.clone(),
         Some(&env),
         ClientFsCaps::default(),
         None,
-        None,
+        Some(perm_req as Arc<dyn PermissionRequester>),
         gate,
         None,
     )

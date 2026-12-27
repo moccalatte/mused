@@ -1,5 +1,7 @@
 //! Built-in cross-platform desktop computer-use tools (`desktop.*`).
 //!
+//! Disabled by default; enable with `MUSED_DESKTOP_TOOLS=1`.
+//!
 //! - **Semantic observation (`desktop.observe`)**: walks the accessibility tree (AT-SPI over a
 //!   pure-Rust D-Bus connection on Linux, the Accessibility API via `osascript -l JavaScript` on
 //!   macOS, UI Automation via PowerShell on Windows) and hands out identity-proof element refs
@@ -173,8 +175,10 @@ pub fn is_desktop_tool_read_only(tool_name: &str, arguments: &Value) -> bool {
     }
 }
 
+/// Built-in desktop tools are **off by default**; opt in with
+/// `MUSED_DESKTOP_TOOLS=1|true|on|yes`.
 pub fn desktop_tools_enabled(env: Option<&EnvMap>) -> bool {
-    env_bool("MUSED_DESKTOP_TOOLS", true, env)
+    env_bool("MUSED_DESKTOP_TOOLS", false, env)
 }
 
 fn allow_sensitive_apps(env: Option<&EnvMap>) -> bool {

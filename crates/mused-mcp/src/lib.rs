@@ -1,4 +1,5 @@
-//! 25-tool general Muse MCP server supporting stdio, Streamable HTTP, and SSE transports.
+//! General Muse MCP server (full/delegate tool profiles) supporting stdio,
+//! Streamable HTTP, and SSE transports.
 
 pub mod http;
 pub mod protocol;
@@ -13,7 +14,7 @@ use mused_core::{MuseClient, MusedError};
 pub use http::{build_http_router, is_loopback_host, validate_http_binding};
 pub use protocol::{handle_jsonrpc_str, handle_jsonrpc_value, McpToolDefinition};
 pub use stdio::{serve_stdio, serve_stdio_io};
-pub use tools::{LocalPathGuard, McpToolRegistry};
+pub use tools::{LocalPathGuard, McpProfile, McpToolRegistry, DELEGATE_TOOLS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {
@@ -31,18 +32,20 @@ pub struct McpServerConfig {
     pub allow_unauthenticated: bool,
     pub enable_raw: bool,
     pub allow_any_path: bool,
+    pub profile: McpProfile,
     pub cwd: PathBuf,
     pub download_dir: PathBuf,
 }
 
-/// Start the 25-tool Muse MCP server over stdio, Streamable HTTP, or SSE.
+/// Start the Muse MCP server over stdio, Streamable HTTP, or SSE.
 pub async fn serve_mcp(config: McpServerConfig, client: Arc<MuseClient>) -> Result<(), MusedError> {
-    let registry = Arc::new(McpToolRegistry::new(
+    let registry = Arc::new(McpToolRegistry::new_with_profile(
         client,
         config.cwd,
         config.download_dir,
         config.enable_raw,
         config.allow_any_path,
+        config.profile,
     ));
 
     match config.transport {

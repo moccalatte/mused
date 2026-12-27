@@ -26,7 +26,7 @@ pub struct AcpServerConfig {
 impl Default for AcpServerConfig {
     fn default() -> Self {
         Self {
-            default_mode: "ask".to_string(),
+            default_mode: "smart".to_string(),
             no_wake: false,
             append_prompt: None,
         }

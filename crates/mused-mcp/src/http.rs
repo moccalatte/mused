@@ -1,4 +1,5 @@
-//! Axum Streamable HTTP & SSE MCP transport with non-loopback refusal and constant-time Bearer auth.
+//! Axum Streamable HTTP & SSE MCP transport with non-loopback refusal, constant-time
+//! Bearer auth, and DNS-rebinding protection (loopback-only `Host`/`Origin` checks).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -63,6 +64,139 @@ pub fn validate_http_binding(
     Err(MusedError::Config(format!(
         "Refusing to bind MCP HTTP/SSE server to non-loopback host {host:?} without authentication. Provide --token or set MUSED_MCP_TOKEN, bind to a loopback host (127.0.0.1, localhost, ::1), or pass --allow-unauthenticated to override."
     )))
+}
+
+/// Validate the optional `:port` suffix of a `Host`-style authority.
+/// Returns the bare host part when the authority is well-formed.
+fn strip_authority_port(authority: &str) -> Option<&str> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    // Bracketed IPv6 literal, optionally followed by `:port`: `[::1]`, `[::1]:8765`.
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        return match after {
+            "" => Some(inside),
+            _ => {
+                let port = after.strip_prefix(':')?;
+                valid_port(port).then_some(inside)
+            }
+        };
+    }
+    // Bare IPv6 loopback without brackets (tolerated; it carries no port).
+    if authority == "::1" {
+        return Some(authority);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => valid_port(port).then_some(host),
+        None => Some(authority),
+    }
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|p| p <= 65535)
+}
+
+/// Return true only when a `Host` header value names a loopback host
+/// (`127.0.0.0/8`, `localhost`, or `::1`), with or without a port.
+/// Anything unparseable (userinfo, trailing-dot names, hex/octal IP forms,
+/// zone IDs, bad ports) fails closed.
+pub fn is_loopback_host_header(host: &str) -> bool {
+    match strip_authority_port(host) {
+        Some(bare) => is_loopback_host(bare),
+        None => false,
+    }
+}
+
+/// Return true only when an `Origin` header value is a serialized
+/// `http://`/`https://` origin whose host is loopback (with or without a
+/// port). The opaque origin `null`, non-HTTP schemes, and origins carrying
+/// a path, query, fragment, or userinfo fail closed.
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty() || authority.contains(['/', '?', '#']) {
+        return false;
+    }
+    is_loopback_host_header(authority)
+}
+
+/// DNS-rebinding guard for one request.
+///
+/// A present `Host` header must name a loopback host and a present `Origin`
+/// header must be a loopback origin; either one failing rejects the request.
+/// Absent headers are allowed so non-browser MCP clients (which typically
+/// send no `Origin`, and in-process transports that set no `Host`) keep
+/// working — a browser driving a rebinding attack always sends both.
+pub fn validate_host_origin_headers(
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(host) = host {
+        if !is_loopback_host_header(host) {
+            return Err("forbidden_host");
+        }
+    }
+    if let Some(origin) = origin {
+        if !is_loopback_origin(origin) {
+            return Err("forbidden_origin");
+        }
+    }
+    Ok(())
+}
+
+/// Extract a single header value; duplicated or non-UTF8 values fail closed.
+fn single_header<'a>(
+    req: &'a Request,
+    name: &axum::http::HeaderName,
+) -> Result<Option<&'a str>, ()> {
+    let mut values = req.headers().get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+async fn host_origin_guard_middleware(req: Request, next: Next) -> Response {
+    let host = single_header(&req, &HOST);
+    let origin = single_header(&req, &ORIGIN);
+    let verdict = match (host, origin) {
+        (Ok(host), Ok(origin)) => validate_host_origin_headers(host, origin),
+        (Err(()), _) => Err("forbidden_host"),
+        (_, Err(())) => Err("forbidden_origin"),
+    };
+    match verdict {
+        Ok(()) => next.run(req).await,
+        Err(code) => {
+            // Never echo the rejected header value back to the caller.
+            let body = serde_json::to_string(&json!({
+                "ok": false,
+                "code": code,
+                "error": "Request rejected: Host and Origin headers must be loopback (DNS-rebinding protection)."
+            }))
+            .unwrap_or_else(|_| r#"{"ok":false,"code":"forbidden_host"}"#.to_string());
+            let mut resp = (StatusCode::FORBIDDEN, body).into_response();
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            resp
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -193,6 +327,9 @@ async fn handle_sse_messages(
 
 /// Build the Axum router serving both Streamable HTTP (`/mcp`) and SSE (`/sse`, `/messages`),
 /// protected by constant-time Bearer token middleware when `token` is configured.
+/// Every route also passes the DNS-rebinding guard (loopback-only `Host`/`Origin`),
+/// which runs before Bearer auth and applies whether or not a token is set, so a
+/// non-loopback bind still requires its token and never accepts a foreign `Host`.
 pub fn build_http_router(registry: Arc<McpToolRegistry>, token: Option<String>) -> Router {
     let state = HttpState {
         registry,
@@ -214,14 +351,16 @@ pub fn build_http_router(registry: Arc<McpToolRegistry>, token: Option<String>) 
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
-    if let Some(tok) = cleaned_token {
+    let router = if let Some(tok) = cleaned_token {
         router.layer(middleware::from_fn_with_state(
             Arc::new(tok),
             bearer_auth_middleware,
         ))
     } else {
         router
-    }
+    };
+    // Outermost layer: runs before Bearer auth on every route.
+    router.layer(middleware::from_fn(host_origin_guard_middleware))
 }
 
 /// Validate host/auth binding, bind `TcpListener`, and serve the MCP HTTP/SSE router.
@@ -256,4 +395,119 @@ fn resolve_bind_addr(host: &str, port: u16) -> Result<SocketAddr, MusedError> {
         .parse()
         .map_err(|e| MusedError::Config(format!("Invalid bind host {host:?}: {e}")))?;
     Ok(SocketAddr::new(ip, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_loopback_host_header, is_loopback_origin, validate_host_origin_headers};
+
+    #[test]
+    fn loopback_host_headers_with_and_without_port_are_accepted() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8765",
+            "127.53.0.9:1",
+            "localhost",
+            "LOCALHOST:8765",
+            "LocalHost",
+            "[::1]",
+            "[::1]:8765",
+            "::1",
+        ] {
+            assert!(is_loopback_host_header(host), "expected loopback: {host}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_or_malformed_host_headers_are_rejected() {
+        for host in [
+            "",
+            "example.com",
+            "example.com:8765",
+            "evil.localhost.example.com",
+            "localhost.example.com",
+            "localhost.",
+            "192.168.1.20",
+            "10.0.0.1:8765",
+            "0.0.0.0",
+            "[::]",
+            "[fe80::1]:8765",
+            "127.0.0.1@evil.example.com",
+            "evil.example.com@127.0.0.1",
+            "127.0.0.1:99999",
+            "127.0.0.1:notaport",
+            "127.0.0.1:",
+            ":8765",
+            "0x7f.0.0.1",
+            "2130706433",
+            "127.1",
+            "[::1",
+            "::1]:8765",
+            "127.0.0.1/path",
+            "127.0.0.1\\@evil.example.com",
+        ] {
+            assert!(!is_loopback_host_header(host), "expected rejection: {host}");
+        }
+    }
+
+    #[test]
+    fn loopback_origins_are_accepted() {
+        for origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8765",
+            "https://localhost:3000",
+            "http://[::1]:8765",
+            "HTTP://LOCALHOST",
+        ] {
+            assert!(
+                is_loopback_origin(origin),
+                "expected loopback origin: {origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_or_malformed_origins_are_rejected() {
+        for origin in [
+            "",
+            "null",
+            "https://evil.example.com",
+            "http://evil.example.com:8765",
+            "http://192.168.1.20:8765",
+            "file://",
+            "ws://127.0.0.1:8765",
+            "http://127.0.0.1:8765/path",
+            "http://user@127.0.0.1:8765",
+            "http://127.0.0.1:8765?x=1",
+            "127.0.0.1:8765",
+            "//127.0.0.1:8765",
+        ] {
+            assert!(!is_loopback_origin(origin), "expected rejection: {origin}");
+        }
+    }
+
+    #[test]
+    fn absent_headers_pass_but_either_foreign_header_rejects() {
+        // Non-browser clients send no Origin (and in-process transports no Host).
+        assert!(validate_host_origin_headers(None, None).is_ok());
+        assert!(validate_host_origin_headers(Some("127.0.0.1:8765"), None).is_ok());
+        assert!(validate_host_origin_headers(None, Some("http://localhost:3000")).is_ok());
+        assert!(
+            validate_host_origin_headers(Some("[::1]:8765"), Some("http://[::1]:3000")).is_ok()
+        );
+
+        assert_eq!(
+            validate_host_origin_headers(Some("evil.example.com"), None),
+            Err("forbidden_host")
+        );
+        assert_eq!(
+            validate_host_origin_headers(Some("127.0.0.1:8765"), Some("https://evil.example.com")),
+            Err("forbidden_origin")
+        );
+        // A foreign Host rejects even when the Origin looks loopback, and vice versa.
+        assert_eq!(
+            validate_host_origin_headers(Some("evil.example.com"), Some("http://127.0.0.1")),
+            Err("forbidden_host")
+        );
+    }
 }

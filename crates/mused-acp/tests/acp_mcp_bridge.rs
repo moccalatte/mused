@@ -670,8 +670,18 @@ async fn builtin_desktop_tools_catalog_mapping_validation_and_env_toggle() {
         &json!({"app": "Firefox"})
     ));
 
-    // 4. Built-in desktop server enabled by default & exposes enums/defaults/instructions
-    let bridge = SessionMcpBridge::new(&[], None, None);
+    // 4. Built-in desktop server is OFF by default; opt in explicitly.
+    let default_bridge = SessionMcpBridge::new(&[], None, Some(&BTreeMap::new()));
+    let default_disc = default_bridge.discover().await;
+    assert!(
+        !default_disc.contains_key(DESKTOP_SERVER_NAME),
+        "desktop tools must be off by default (MUSED_DESKTOP_TOOLS unset)"
+    );
+    default_bridge.close().await;
+
+    let mut on_env = BTreeMap::new();
+    on_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
+    let bridge = SessionMcpBridge::new(&[], None, Some(&on_env));
     let discovered = bridge.discover().await;
     assert!(discovered.contains_key(DESKTOP_SERVER_NAME));
     assert_eq!(discovered[DESKTOP_SERVER_NAME].len(), 19);
@@ -1060,8 +1070,9 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
         "url": url
     })];
 
-    // 1. Default (MUSED_DESKTOP_AUTO_YIELD unset): built-in desktop stays enabled AND [Host Tool Priority] is emitted
-    let default_env = BTreeMap::new();
+    // 1. Desktop opted in, MUSED_DESKTOP_AUTO_YIELD unset: built-in desktop stays enabled AND [Host Tool Priority] is emitted
+    let mut default_env = BTreeMap::new();
+    default_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
     let default_bridge = SessionMcpBridge::new(&specs, None, Some(&default_env));
     default_bridge.discover().await;
     assert!(
@@ -1082,6 +1093,7 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
 
     // 2. MUSED_DESKTOP_AUTO_YIELD=1 yields built-in desktop to external computer-use and records diagnostic
     let mut yield_env = BTreeMap::new();
+    yield_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
     yield_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
     let yield_bridge = SessionMcpBridge::new(&specs, None, Some(&yield_env));
     yield_bridge.discover().await;
@@ -1099,15 +1111,15 @@ async fn mcp_bridge_host_tool_priority_and_desktop_auto_yield() {
     );
     yield_bridge.close().await;
 
-    // 3. MUSED_DESKTOP_AUTO_YIELD=1 with explicit MUSED_DESKTOP_TOOLS=1 keeps both active
+    // 3. MUSED_DESKTOP_AUTO_YIELD=0 with explicit MUSED_DESKTOP_TOOLS=1 keeps both active
     let mut forced_env = BTreeMap::new();
-    forced_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "1".into());
+    forced_env.insert("MUSED_DESKTOP_AUTO_YIELD".into(), "0".into());
     forced_env.insert("MUSED_DESKTOP_TOOLS".into(), "1".into());
     let forced_bridge = SessionMcpBridge::new(&specs, None, Some(&forced_env));
     forced_bridge.discover().await;
     assert!(
         forced_bridge.server_names().contains(&"desktop".to_string()),
-        "explicit MUSED_DESKTOP_TOOLS=1 must keep built-in desktop active even with MUSED_DESKTOP_AUTO_YIELD=1"
+        "MUSED_DESKTOP_AUTO_YIELD=0 must keep built-in desktop active alongside external computer-use"
     );
     let forced_catalog = forced_bridge.build_tools_catalog_only().await;
     assert!(forced_catalog.contains("[Host Tool Priority]"));

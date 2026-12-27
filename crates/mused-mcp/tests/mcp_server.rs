@@ -7,7 +7,10 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use mused_core::{redact_sensitive, EnvMap, MuseClient};
-use mused_mcp::{build_http_router, serve_stdio_io, validate_http_binding, McpToolRegistry};
+use mused_mcp::{
+    build_http_router, serve_stdio_io, validate_http_binding, McpProfile, McpToolRegistry,
+    DELEGATE_TOOLS,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::BufReader;
@@ -27,7 +30,7 @@ fn test_client(tmp: &TempDir) -> Arc<MuseClient> {
 }
 
 #[test]
-fn registry_exposes_exact_25_tools_with_valid_json_schemas() {
+fn registry_exposes_exact_27_tools_with_valid_json_schemas() {
     let tmp = TempDir::new().unwrap();
     let client = test_client(&tmp);
     let cwd = tmp.path().join("work");
@@ -37,9 +40,9 @@ fn registry_exposes_exact_25_tools_with_valid_json_schemas() {
 
     let registry = McpToolRegistry::new(client, cwd, dl, false, false);
     let tools = registry.list_tools();
-    assert_eq!(tools.len(), 25, "expected exact 25 MCP tools");
+    assert_eq!(tools.len(), 27, "expected exact 27 MCP tools");
 
-    let expected: [&str; 25] = [
+    let expected: [&str; 27] = [
         "muse_status",
         "muse_usage",
         "muse_wake",
@@ -65,6 +68,8 @@ fn registry_exposes_exact_25_tools_with_valid_json_schemas() {
         "muse_project_init",
         "muse_project_resolve",
         "muse_project_list",
+        "muse_approvals",
+        "muse_approve",
     ];
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, expected);
@@ -118,6 +123,29 @@ async fn muse_raw_is_disabled_by_default_and_redacts_when_enabled() {
     assert_eq!(unknown_route["ok"], json!(false));
     assert_eq!(unknown_route["code"], json!("invalid_arguments"));
 
+    // Approval-decide route is blocked even with raw enabled: it would
+    // bypass muse_approve's once-only gate and audit log. Blocked
+    // before any gateway call, so no auth is needed to prove it.
+    let decide_route = enabled_registry
+        .call_tool(
+            "muse_raw",
+            json!({
+                "method": "egress.approval.decide",
+                "path_params": { "approval_id": "apr-1" },
+                "body": { "decision": "allow_always", "scope": "domain" }
+            }),
+        )
+        .await;
+    assert_eq!(decide_route["ok"], json!(false));
+    assert_eq!(decide_route["code"], json!("raw_route_blocked"));
+    assert!(
+        decide_route["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("muse_approve"),
+        "{decide_route}"
+    );
+
     let valid_route_no_auth = enabled_registry
         .call_tool("muse_raw", json!({ "method": "identity" }))
         .await;
@@ -160,15 +188,32 @@ async fn local_path_guard_confines_upload_download_send_to_cwd_and_download_dir_
 
     let confined = McpToolRegistry::new(Arc::clone(&client), cwd.clone(), dl.clone(), false, false);
 
-    // Inside cwd (including .env — ZERO filename secret denylist!) and download_dir pass guard
-    assert!(confined
-        .path_guard()
-        .rejection(Some(".env"), "Local path")
-        .is_none());
-    assert!(confined
-        .path_guard()
-        .rejection(Some(&inside_env.display().to_string()), "Local path")
-        .is_none());
+    // Secret paths are denylisted even inside cwd (unless
+    // MUSED_ALLOW_SECRET_READ=1, which this test does not set).
+    if std::env::var("MUSED_ALLOW_SECRET_READ").ok().as_deref() != Some("1") {
+        let env_rejection = confined
+            .path_guard()
+            .rejection(Some(".env"), "Local path")
+            .expect(".env inside cwd must be rejected as a secret path");
+        assert_eq!(env_rejection["code"], json!("secret_path_blocked"));
+        assert!(confined
+            .path_guard()
+            .rejection(Some(&inside_env.display().to_string()), "Local path")
+            .is_some());
+
+        let upload_env = confined
+            .call_tool("muse_upload", json!({ "local_path": ".env" }))
+            .await;
+        assert_eq!(upload_env["code"], json!("secret_path_blocked"));
+
+        let download_env = confined
+            .call_tool(
+                "muse_download",
+                json!({ "remote_path": "workspace/.env", "dest_path": "env-copy.txt" }),
+            )
+            .await;
+        assert_eq!(download_env["code"], json!("secret_path_blocked"));
+    }
     assert!(confined
         .path_guard()
         .rejection(Some(&dl_file.display().to_string()), "Destination path")
@@ -244,12 +289,27 @@ async fn local_path_guard_confines_upload_download_send_to_cwd_and_download_dir_
         assert_eq!(res["code"], json!("path_not_allowed"));
     }
 
-    // With allow_any_path=true, confinement is lifted
+    // With allow_any_path=true, confinement is lifted (secret denylist is not)
     let unconfined = McpToolRegistry::new(client, cwd, dl, false, true);
+    let outside_plain = outside.join("plain.txt");
+    fs::write(&outside_plain, "plain").unwrap();
     assert!(unconfined
         .path_guard()
-        .rejection(Some(&outside_file.display().to_string()), "Local path")
+        .rejection(Some(&outside_plain.display().to_string()), "Local path")
         .is_none());
+    if std::env::var("MUSED_ALLOW_SECRET_READ").ok().as_deref() != Some("1") {
+        // `secret.txt` stays blocked by the denylist even unconfined.
+        assert!(unconfined
+            .path_guard()
+            .rejection(Some(&outside_file.display().to_string()), "Local path")
+            .is_some());
+    }
+    if std::env::var("MUSED_ALLOW_SECRET_READ").ok().as_deref() != Some("1") {
+        assert!(unconfined
+            .path_guard()
+            .rejection(Some(&inside_env.display().to_string()), "Local path")
+            .is_some());
+    }
 }
 
 #[test]
@@ -343,7 +403,7 @@ async fn http_bearer_middleware_enforces_constant_time_token_and_returns_401_www
     let bytes = resp_ok.into_body().collect().await.unwrap().to_bytes();
     let parsed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(parsed["id"], json!(7));
-    assert_eq!(parsed["result"]["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(parsed["result"]["tools"].as_array().unwrap().len(), 27);
 }
 
 #[tokio::test]
@@ -407,10 +467,105 @@ async fn stdio_jsonrpc_handles_initialize_tools_list_and_tools_call_without_poll
 
     let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(list_resp["id"], json!(2));
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 25);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 27);
 
     let call_resp: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(call_resp["id"], json!(3));
     assert_eq!(call_resp["result"]["structuredContent"]["ok"], json!(true));
     assert_eq!(call_resp["result"]["structuredContent"]["count"], json!(0));
+}
+
+#[tokio::test]
+async fn delegate_profile_filters_tool_list_and_rejects_outside_tools() {
+    let tmp = TempDir::new().unwrap();
+    let client = test_client(&tmp);
+    let cwd = tmp.path().join("work");
+    let dl = tmp.path().join("downloads");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&dl).unwrap();
+
+    let registry =
+        McpToolRegistry::new_with_profile(client, cwd, dl, false, false, McpProfile::Delegate);
+    assert_eq!(registry.profile(), McpProfile::Delegate);
+
+    let names: Vec<&str> = registry
+        .list_tools()
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(names.len(), DELEGATE_TOOLS.len());
+    for tool in DELEGATE_TOOLS {
+        assert!(names.contains(tool), "delegate must expose {tool}");
+        assert!(registry.has_tool(tool));
+    }
+    for tool in [
+        "muse_raw",
+        "muse_usage",
+        "muse_wake",
+        "muse_thread_delete",
+        "muse_memory_search",
+        "muse_tasks",
+        "muse_project_list",
+        "muse_feed",
+    ] {
+        assert!(!names.contains(&tool), "delegate must hide {tool}");
+        assert!(!registry.has_tool(tool));
+        // Dispatch rejects outside-profile tools as unknown.
+        let res = registry.call_tool(tool, json!({})).await;
+        assert_eq!(res["ok"], json!(false), "{tool}");
+        assert_eq!(
+            res["error"],
+            json!(format!("Unknown tool: {tool}")),
+            "{tool}"
+        );
+    }
+
+    // Approval tools exist in the delegate profile; argument validation
+    // runs without needing a gateway.
+    let bad_decision = registry
+        .call_tool(
+            "muse_approve",
+            json!({ "approval_id": "apr-1", "decision": "maybe" }),
+        )
+        .await;
+    assert_eq!(bad_decision["code"], json!("invalid_arguments"));
+    let missing_id = registry
+        .call_tool("muse_approve", json!({ "decision": "allow" }))
+        .await;
+    assert_eq!(missing_id["code"], json!("invalid_arguments"));
+
+    // Session/always/domain scope is rejected outright for every tier
+    // (never silently downgraded to once, never sent to the gateway),
+    // for allow and deny alike. Rejection happens before any gateway
+    // lookup, so no gateway is needed.
+    for args in [
+        json!({ "approval_id": "apr-1", "decision": "allow", "scope": "session" }),
+        json!({ "approval_id": "apr-1", "decision": "allow_session" }),
+        json!({ "approval_id": "apr-1", "decision": "allow", "scope": "always" }),
+        json!({ "approval_id": "apr-1", "decision": "allow", "scope": "domain" }),
+        json!({ "approval_id": "apr-1", "decision": "deny", "scope": "domain" }),
+        json!({ "approval_id": "apr-1", "decision": "allow_always" }),
+    ] {
+        let res = registry.call_tool("muse_approve", args).await;
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert_eq!(res["code"], json!("approval_scope_not_allowed"), "{res}");
+        assert!(
+            res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not downgraded"),
+            "{res}"
+        );
+    }
+
+    // The advertised schema offers only once scope.
+    let approve_def = registry
+        .list_tools()
+        .iter()
+        .find(|t| t.name == "muse_approve")
+        .expect("muse_approve in delegate profile");
+    assert_eq!(
+        approve_def.input_schema["properties"]["scope"]["enum"],
+        json!(["once"])
+    );
 }
