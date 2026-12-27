@@ -1,7 +1,8 @@
 # mused
 
-Let another agent drive your personal Muse (muse.ai) — as an **MCP
-server** for a supervising agent, or as an **ACP agent** in your editor.
+Let another agent drive your personal Muse (muse.ai) — one binary,
+three doors: an **MCP server** for a supervising agent, an **ACP agent**
+in your editor, or an **OpenAI-compatible model endpoint**.
 
 ```text
 You → Claude in T3 Code / Claude Code (supervisor)
@@ -125,6 +126,26 @@ You then talk to Muse directly in that client, with local workspace
 tools confined to the session directory. Default permission mode is
 `smart` (below); `--mode ask|auto_edits|full_auto` or
 `MUSED_DEFAULT_MODE` changes it.
+
+## Use it as a model endpoint (OpenAI-compatible)
+
+```sh
+MUSED_SERVE_TOKEN=... mused serve --port 18612   # loopback by default
+```
+
+`GET /v1/models`, `POST /v1/chat/completions` (SSE streaming or not),
+bearer auth when a token is set, OpenAI-shaped errors. Models:
+
+| Model | Semantics |
+| --- | --- |
+| `muse`, `muse-side` | persistent side chat per conversation; history is matched and only new messages are sent |
+| `muse-main` | the main chat |
+| `muse-ephemeral` | fresh throwaway thread per request, deleted after |
+
+Client `tools` are emulated: Muse emits a compact tool block that is
+parsed back into OpenAI `tool_calls`. Streaming sends keep-alives and
+delivers content at turn end (upstream turns are polled, not
+token-streamed). Non-loopback binds require a token.
 
 ## Smart auto-approve
 

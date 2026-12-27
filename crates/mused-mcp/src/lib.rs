@@ -2,6 +2,7 @@
 //! Streamable HTTP, and SSE transports.
 
 pub mod http;
+pub mod openai;
 pub mod protocol;
 pub mod stdio;
 pub mod tools;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use mused_core::{MuseClient, MusedError};
 
 pub use http::{build_http_router, is_loopback_host, validate_http_binding};
+pub use openai::{serve_openai, ServeConfig};
 pub use protocol::{handle_jsonrpc_str, handle_jsonrpc_value, McpToolDefinition};
 pub use stdio::{serve_stdio, serve_stdio_io};
 pub use tools::{LocalPathGuard, McpProfile, McpToolRegistry, DELEGATE_TOOLS};

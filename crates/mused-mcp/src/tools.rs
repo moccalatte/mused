@@ -2550,7 +2550,7 @@ struct WatcherOutcome {
 /// dropped. Endpoint errors are recorded, never propagated. The task is
 /// always stopped and joined (or aborted after a short grace) by
 /// [`ApprovalWatcher::finish`].
-struct ApprovalWatcher {
+pub(crate) struct ApprovalWatcher {
     stop: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<WatcherOutcome>,
     client: Arc<MuseClient>,
@@ -2564,7 +2564,7 @@ struct ApprovalWatcher {
 }
 
 impl ApprovalWatcher {
-    fn start(
+    pub(crate) fn start(
         client: Arc<MuseClient>,
         session_id: Option<String>,
         exclude_preexisting: bool,
@@ -2682,7 +2682,7 @@ impl ApprovalWatcher {
     /// Stop the watcher, run one final sweep, and merge
     /// `pending_approvals` (plus auto-approved/error fields when present)
     /// into the tool result. Never fails the result.
-    async fn finish(self, mut result: Value) -> Value {
+    pub(crate) async fn finish(self, mut result: Value) -> Value {
         self.stop.store(true, Ordering::Relaxed);
         let abort = self.handle.abort_handle();
         let mut outcome = match tokio::time::timeout(Duration::from_secs(5), self.handle).await {

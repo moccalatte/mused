@@ -30,7 +30,7 @@ use mused_core::{
     validate_account_name, CdpLoginOptions, MuseClient, MusedError, SendOptions,
     WorkspaceStateStore, ACCOUNT_ENV, VERSION,
 };
-use mused_mcp::{serve_mcp, McpProfile, McpServerConfig, McpTransport};
+use mused_mcp::{serve_mcp, serve_openai, McpProfile, McpServerConfig, McpTransport, ServeConfig};
 use serde_json::{json, Value};
 
 const EXIT_OK: i32 = 0;
@@ -267,6 +267,25 @@ enum Commands {
         /// (default: full, or MUSED_MCP_PROFILE)
         #[arg(long, value_enum)]
         profile: Option<McpProfileArg>,
+    },
+
+    /// Run the OpenAI-compatible model endpoint (muse/muse-side/muse-main/muse-ephemeral)
+    Serve {
+        /// Bind host (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind port (default: 18612)
+        #[arg(long, default_value_t = 18612)]
+        port: u16,
+        /// Bearer token (or set MUSED_SERVE_TOKEN)
+        #[arg(long)]
+        token: Option<String>,
+        /// Allow binding non-loopback without a bearer token
+        #[arg(long)]
+        allow_unauthenticated: bool,
+        /// Seconds to wait for one Muse turn (default: 600)
+        #[arg(long, default_value_t = 600.0)]
+        timeout: f64,
     },
 
     /// List, create, rename, pin, archive, or delete Muse threads
@@ -1124,6 +1143,31 @@ async fn dispatch(command: Commands, as_json: bool, no_wake: bool) -> Result<i32
             };
             let client = Arc::new(MuseClient::new(None, !no_wake, Duration::from_secs(60)));
             serve_mcp(config, client).await?;
+            Ok(EXIT_OK)
+        }
+
+        Commands::Serve {
+            host,
+            port,
+            token,
+            allow_unauthenticated,
+            timeout,
+        } => {
+            let effective_token = token
+                .or_else(|| std::env::var("MUSED_SERVE_TOKEN").ok())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            let paths = resolve_paths(None);
+            let config = ServeConfig {
+                host,
+                port,
+                token: effective_token,
+                allow_unauthenticated,
+                state_dir: paths.account_dir,
+                timeout: Duration::from_secs_f64(timeout.max(1.0)),
+            };
+            let client = Arc::new(MuseClient::new(None, !no_wake, Duration::from_secs(60)));
+            serve_openai(config, client).await?;
             Ok(EXIT_OK)
         }
         Commands::Threads(args) => {
