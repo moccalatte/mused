@@ -103,9 +103,9 @@ By default, `mused mcp` only accepts local paths for `muse_upload` (`local_path`
 
 ## Release Integrity and Trust Model
 
-Official GitHub Releases at <https://github.com/moccalatte/mused/releases> are built by the `Release` GitHub Actions workflow from a version tag. Every third-party action in CI and release workflows is pinned to a full 40-character commit SHA.
+No release of this fork has been published yet; until one is, build from source (see README) and treat the installers and `mused update` as not yet usable. When releases are published at <https://github.com/moccalatte/mused/releases>, they will be built by the `Release` GitHub Actions workflow from a version tag. Every third-party action in CI and release workflows is pinned to a full 40-character commit SHA.
 
-Each release publishes these assets:
+Each such release will publish these assets:
 
 - prebuilt native archives for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`), and Windows (`x86_64-pc-windows-msvc`),
 - the installers `install.sh` and `install.ps1`,
@@ -119,7 +119,7 @@ What each mechanism protects against:
 Verify a downloaded release asset with the GitHub CLI:
 
 ```sh
-gh attestation verify mused-0.3.0-x86_64-unknown-linux-musl.tar.gz --repo moccalatte/mused
+gh attestation verify mused-<version>-x86_64-unknown-linux-musl.tar.gz --repo moccalatte/mused
 gh attestation verify install.sh --repo moccalatte/mused
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
