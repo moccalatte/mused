@@ -143,9 +143,45 @@ bearer auth when a token is set, OpenAI-shaped errors. Models:
 | `muse-ephemeral` | fresh throwaway thread per request, deleted after |
 
 Client `tools` are emulated: Muse emits a compact tool block that is
-parsed back into OpenAI `tool_calls`. Streaming sends keep-alives and
+parsed back into OpenAI `tool_calls` (legacy `functions` /
+`function_call` also accepted; `tool_choice` `auto` / `none` /
+`required` / forced function honored, with one repair turn when a
+required call is answered in prose). Streaming sends keep-alives and
 delivers content at turn end (upstream turns are polled, not
-token-streamed). Non-loopback binds require a token.
+token-streamed); validation errors are real HTTP statuses even for
+streaming requests. Non-loopback binds require a token.
+
+Honest limits of the endpoint:
+
+- Sampling parameters (`temperature`, `top_p`, `max_tokens`, `stop`,
+  penalties, `seed`, `n`, `logprobs`, ...) are accepted and ignored:
+  exactly one choice is returned and `finish_reason` is `stop` or
+  `tool_calls`, never `length`. `usage` is a chars/4 estimate, not
+  real token counts.
+- `image_url` parts with a `data:` URI are uploaded (max 4 per turn,
+  10 MB each); `http(s)` image URLs are not fetched and degrade to a
+  placeholder note. Audio/file parts are noted, not processed.
+- Reply media (generated images, assembled video, files) is
+  downloaded to `serve-media/` in the account state dir and embedded
+  in the reply as a markdown `data:` URI when it is at most 1 MB;
+  larger files are named with their size instead of a host path.
+  Dead `sandbox://` links never reach the client. In
+  `response_format` JSON mode the reply stays pure JSON, so media
+  embeds and approval notes are suppressed there.
+- Side-chat history matching keys on system prompt + first user
+  message + model + the OpenAI `user` field (or an explicit
+  `conversation_id` in the request body). Two different conversations
+  that share all of those still collide; send `conversation_id` or
+  distinct `user` values to separate them. An exact resend of the
+  last answered history returns the cached reply without a new
+  upstream turn.
+- Approvals during a turn follow smart auto-approve: green/yellow
+  auto-approve, red/unknown wait for a human in the Muse app and are
+  surfaced in the reply (or in the 504 if the turn times out on
+  them). A client disconnect mid-stream does not cancel the upstream
+  turn; a side conversation caches its reply for an exact retry.
+- No CORS headers: browser-direct clients are not supported;
+  server-side gateways and SDKs are the intended consumers.
 
 ## Smart auto-approve
 
