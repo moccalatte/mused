@@ -667,10 +667,10 @@ async fn prompt_queue_fifo_ordering_cancel_and_steering_preemption() {
             .collect();
         assert_eq!(stream_msgs.len(), 2);
         assert!(stream_msgs[0].contains("FIFO-1"));
-        assert!(stream_msgs[0].contains("[Local tools]"));
+        assert!(stream_msgs[0].contains("mused-tool-call"));
         assert!(stream_msgs[1].contains("FIFO-2"));
         assert!(
-            !stream_msgs[1].contains("[Local tools]"),
+            !stream_msgs[1].contains("mused-tool-call"),
             "FIFO Turn 2 must NOT duplicate Turn-1 preamble"
         );
     }
@@ -980,9 +980,9 @@ async fn session_load_replay_hygiene_no_duplicate_preamble_or_chunks() {
         .filter_map(|(_, b)| b.as_ref()?.get("message")?.as_str())
         .collect();
     assert_eq!(stream_msgs.len(), 2);
-    assert!(stream_msgs[0].contains("[Local tools]"));
+    assert!(stream_msgs[0].contains("mused-tool-call"));
     assert!(
-        !stream_msgs[1].contains("[Local tools]"),
+        !stream_msgs[1].contains("mused-tool-call"),
         "reloaded session must not re-send duplicate preamble: {}",
         stream_msgs[1]
     );

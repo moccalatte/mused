@@ -3481,13 +3481,15 @@ async fn auto_skills_catalog_and_read_skill_load_workspace_and_user_skills_safel
         .collect();
     assert_eq!(stream_msgs.len(), 2);
 
-    // Turn 1 preamble has both `[Local MCP Tools]` (`workspace.read_skill`) and `[Available Local Skills]`.
-    assert!(stream_msgs[0].contains("workspace.read_skill"));
-    assert!(stream_msgs[0].contains("[Available Local Skills]"));
-    assert!(stream_msgs[0].contains("### Workspace Skills"));
-    assert!(stream_msgs[0].contains("- `repo-guide`: Project architecture rules."));
-    assert!(stream_msgs[0].contains("### User Skills"));
-    assert!(stream_msgs[0].contains("- `global-style`: Global clean coding style."));
+    // Turn 1 minimal scaffold names read_skill; skills catalog is lazy and
+    // flushes with the first tool result (round 2).
+    assert!(stream_msgs[0].contains("read_skill"));
+    assert!(!stream_msgs[0].contains("[Available Local Skills]"));
+    assert!(stream_msgs[1].contains("[Available Local Skills]"));
+    assert!(stream_msgs[1].contains("### Workspace Skills"));
+    assert!(stream_msgs[1].contains("- `repo-guide`: Project architecture rules."));
+    assert!(stream_msgs[1].contains("### User Skills"));
+    assert!(stream_msgs[1].contains("- `global-style`: Global clean coding style."));
 
     // Round 2 receives user-space skill body, while traversal and outside read_file are blocked.
     assert!(stream_msgs[1].contains("[Skill: global-style (user)]"));
@@ -3609,9 +3611,9 @@ async fn resumed_session_deduplicates_preamble_and_delivers_missed_proactive_upd
         })
         .collect();
     assert_eq!(stream_msgs.len(), 2);
-    // Turn 1 had full preamble including ACP turn lifecycle rule.
-    assert!(stream_msgs[0].contains("[Session] cwd"));
-    assert!(stream_msgs[0].contains("Finish within the turn"));
+    // Turn 1 had the minimal scaffold (cwd + thread scope).
+    assert!(stream_msgs[0].contains("[mused] cwd `"));
+    assert!(stream_msgs[0].contains("this thread only"));
     // Turn 2 after idle close + session/load must NOT re-send the 50KB preamble!
     assert_eq!(
         stream_msgs[1], "Mana?",
@@ -3933,7 +3935,7 @@ async fn malformed_tool_call_block_feeds_parse_error_back_to_muse_for_retry() {
 }
 
 #[tokio::test]
-async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
+async fn minimal_scaffold_turn1_and_lazy_context_on_reload() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("project");
     fs::create_dir_all(ws.join(".git")).unwrap();
@@ -3953,11 +3955,15 @@ async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
     .unwrap();
 
     let backend = MockBackend::new(&tmp);
-    backend.stream_events.lock().await.push_back(json!({
-        "seq": 1,
-        "event_name": "delta.turn_done",
-        "payload": { "session_id": "muse-sess-1" }
-    }));
+    for seq in 1..=3 {
+        let mut turn = VecDeque::new();
+        turn.push_back(json!({
+            "seq": seq,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+        backend.turn_streams.lock().await.push_back(turn);
+    }
 
     let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
     let agent = MuseACPAgent::new(
@@ -3975,160 +3981,36 @@ async fn static_first_preamble_ordering_and_context_preamble_breakdown() {
         .await
         .unwrap();
 
-    let res = agent
-        .session_prompt(SessionPromptParams {
-            session_id: sess.session_id.clone(),
-            prompt: vec![json!({ "type": "text", "text": "hello world" })],
-        })
-        .await
-        .unwrap();
-    assert_eq!(res.stop_reason, "end_turn");
-
-    let calls = backend.calls.lock().await.clone();
-    let sent_msg = calls
-        .iter()
-        .find(|(m, _)| m == "chat.stream")
-        .and_then(|(_, b)| b.as_ref())
-        .and_then(|v| v.get("message"))
-        .and_then(|v| v.as_str())
-        .expect("must send chat.stream message");
-
-    let idx_tool_rules = sent_msg.find("[Local tools]").expect("missing tool_rules");
-    let idx_no_widget = sent_msg
-        .find("Do NOT use interactive choice widgets")
-        .or_else(|| sent_msg.find(mused_core::NO_WIDGET_INSTRUCTIONS))
-        .expect("missing no_widget");
-    let idx_isolation = sent_msg
-        .find("[Session] cwd")
-        .expect("missing session_isolation");
-    let idx_mcp_tools = sent_msg
-        .find("[Local MCP Tools]")
-        .expect("missing mcp_tools");
-    let idx_context_files = sent_msg
-        .find("[Project & User Context Files]")
-        .expect("missing context_files");
-    let idx_skills = sent_msg
-        .find("[Available Local Skills]")
-        .expect("missing skills_catalog");
-    let idx_custom = sent_msg
-        .find("[Custom Instructions]")
-        .expect("missing custom_instructions");
-
-    // User prompt first: thread title/preview must be the user's words,
-    // scaffold only after the delimiter.
-    assert!(
-        sent_msg.starts_with("hello world\n\n---\n[mused session context]\n"),
-        "user prompt must lead the first message: {}",
-        &sent_msg[..sent_msg.len().min(200)]
-    );
-    assert!(idx_tool_rules < idx_no_widget);
-    assert!(idx_no_widget < idx_isolation);
-    assert!(idx_isolation < idx_mcp_tools);
-    assert!(idx_mcp_tools < idx_context_files);
-    assert!(idx_context_files < idx_skills);
-    assert!(idx_skills < idx_custom);
-    assert!(sent_msg.contains("Always run cargo test."));
-    assert!(sent_msg.contains("Prefer concise answers."));
-    assert!(sent_msg.contains("CLI append note."));
-
-    // /context must display per-block preamble token estimates
+    // Turn 1: user prompt first, minimal scaffold (<400 bytes after it),
+    // heavy blocks absent even though context files/skills/custom exist.
+    let prompt = "buatkan gambar semiconductor 3d";
     agent
         .session_prompt(SessionPromptParams {
             session_id: sess.session_id.clone(),
-            prompt: vec![json!({ "type": "text", "text": "/context" })],
+            prompt: vec![json!({ "type": "text", "text": prompt })],
         })
         .await
         .unwrap();
-
-    let updates = sink_raw.updates.lock().await;
-    let ctx_md = updates
-        .iter()
-        .rev()
-        .find_map(|(_, u)| match u {
-            SessionUpdate::AgentMessageChunk { content }
-                if content.text.contains("Preamble breakdown") =>
-            {
-                Some(content.text.clone())
-            }
-            _ => None,
-        })
-        .expect("/context must emit Preamble breakdown section");
-    assert!(ctx_md.contains("`tool_rules`"));
-    assert!(ctx_md.contains("`context_files`"));
-    assert!(ctx_md.contains("`custom_instructions`"));
-}
-
-#[tokio::test]
-async fn post_compaction_anti_rot_refresh_reanchors_next_turn() {
-    let tmp = TempDir::new().unwrap();
-    let ws = tmp.path().join("project");
-    fs::create_dir_all(ws.join(".git")).unwrap();
-    fs::write(ws.join("AGENTS.md"), "Follow strict tests.").unwrap();
-
-    let backend = MockBackend::new(&tmp);
-    let mut turn1 = VecDeque::new();
-    turn1.push_back(json!({
-        "seq": 1,
-        "event_name": "context.compacted",
-        "payload": { "session_id": "muse-sess-1", "content": "Compacted summary" }
-    }));
-    turn1.push_back(json!({
-        "seq": 2,
-        "event_name": "delta.text",
-        "payload": { "session_id": "muse-sess-1", "message_id": "m1", "delta": "Turn 1 done." }
-    }));
-    turn1.push_back(json!({
-        "seq": 3,
-        "event_name": "task.status",
-        "payload": { "session_id": "muse-sess-1", "status": "completed" }
-    }));
-
-    let mut turn2 = VecDeque::new();
-    turn2.push_back(json!({
-        "seq": 4,
-        "event_name": "delta.text",
-        "payload": { "session_id": "muse-sess-1", "message_id": "m2", "delta": "Turn 2 done." }
-    }));
-    turn2.push_back(json!({
-        "seq": 5,
-        "event_name": "task.status",
-        "payload": { "session_id": "muse-sess-1", "status": "completed" }
-    }));
-
-    {
-        let mut ts = backend.turn_streams.lock().await;
-        ts.push_back(turn1);
-        ts.push_back(turn2);
-    }
-
-    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
-    let agent = MuseACPAgent::new(
-        Arc::clone(&backend) as Arc<dyn MuseBackend>,
-        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
-        Some(AcpMode::FullAuto),
-    )
-    .with_append_prompt(Some("Keep responses short.".to_string()));
-
-    let sess = agent
-        .session_new(SessionNewParams {
-            cwd: ws.display().to_string(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
+    // Turn 2 (follow-up, no tool call, no reload): completely clean.
     agent
         .session_prompt(SessionPromptParams {
             session_id: sess.session_id.clone(),
-            prompt: vec![json!({ "type": "text", "text": "first" })],
+            prompt: vec![json!({ "type": "text", "text": "lanjut" })],
         })
         .await
         .unwrap();
-
+    // /reload flushes the lazy context on the next prompt.
     agent
         .session_prompt(SessionPromptParams {
             session_id: sess.session_id.clone(),
-            prompt: vec![json!({ "type": "text", "text": "second" })],
+            prompt: vec![json!({ "type": "text", "text": "/reload" })],
+        })
+        .await
+        .unwrap();
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "sekarang kerja" })],
         })
         .await
         .unwrap();
@@ -4144,14 +4026,74 @@ async fn post_compaction_anti_rot_refresh_reanchors_next_turn() {
                 .map(str::to_string)
         })
         .collect();
-    assert_eq!(stream_msgs.len(), 2);
+    assert_eq!(stream_msgs.len(), 3, "msgs: {stream_msgs:?}");
+    let first = &stream_msgs[0];
     assert!(
-        stream_msgs[1].contains("[Post-Compaction Session Refresh]"),
-        "turn after compaction must include refresh block: {}",
-        stream_msgs[1]
+        first.starts_with(&format!("{prompt}\n\n---\n[mused] cwd `")),
+        "user prompt must lead, minimal scaffold after: {first}"
     );
-    assert!(stream_msgs[1].contains("AGENTS.md"));
-    assert!(stream_msgs[1].contains("Keep responses short."));
+    let scaffold_bytes = first.len() - prompt.len();
+    assert!(
+        scaffold_bytes < 400,
+        "turn-1 scaffold must stay <400 bytes after prompt, got {scaffold_bytes}: {first}"
+    );
+    assert!(first.contains("Number choices."));
+    assert!(first.contains("[Local tools] visible block, then stop:\n```mused-tool-call\n{\"tool\":\"workspace.read_file\""));
+    assert!(first.contains(
+        "workspace: read_file edit_file(path,old_text,new_text) write_file(path,content)"
+    ));
+    for heavy in [
+        "[Local MCP Tools]",
+        "[Project & User Context Files]",
+        "[Available Local Skills]",
+        "[Custom Instructions]",
+        "Always run cargo test.",
+        "Prefer concise answers.",
+        "CLI append note.",
+        "sandbox://workspace/",
+    ] {
+        assert!(!first.contains(heavy), "heavy block leaked turn 1: {heavy}");
+    }
+    assert_eq!(stream_msgs[1], "lanjut", "follow-up must be clean");
+    let third = &stream_msgs[2];
+    assert!(third.starts_with("sekarang kerja\n\n---\n[mused reloaded context]\n"));
+    for heavy in [
+        "[Session] cwd",
+        "[Local MCP Tools]",
+        "Always run cargo test.",
+        "demo-skill",
+        "Prefer concise answers.",
+        "CLI append note.",
+    ] {
+        assert!(
+            third.contains(heavy),
+            "lazy block missing after reload: {heavy}"
+        );
+    }
+
+    // /context shows per-block estimates (lazy blocks after flush).
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "/context" })],
+        })
+        .await
+        .unwrap();
+    let updates = sink_raw.updates.lock().await;
+    let ctx_md = updates
+        .iter()
+        .rev()
+        .find_map(|(_, u)| match u {
+            SessionUpdate::AgentMessageChunk { content }
+                if content.text.contains("Preamble breakdown") =>
+            {
+                Some(content.text.clone())
+            }
+            _ => None,
+        })
+        .expect("/context must emit Preamble breakdown section");
+    assert!(ctx_md.contains("`context_files`"), "{ctx_md}");
+    assert!(ctx_md.contains("`custom_instructions`"), "{ctx_md}");
 }
 
 #[tokio::test]
@@ -4245,7 +4187,8 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
         }));
     }
 
-    // Turn 2 should inject ONLY the changed context_files block (not unchanged tool_rules/session_isolation)
+    // Turn 2: /reload flushes pending lazy context (incl. updated AGENTS.md);
+    // the minimal turn-1 scaffold itself is not resent.
     agent
         .session_prompt(SessionPromptParams {
             session_id: sess.session_id.clone(),
@@ -4269,13 +4212,18 @@ async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
     assert!(stream_msgs[1].contains("[mused reloaded context]"));
     assert!(stream_msgs[1].contains("Version 2 updated rules."));
     assert!(
-        !stream_msgs[1].contains("[Local tools]"),
-        "unchanged static tool_rules must NOT be resent after /reload: {}",
+        !stream_msgs[0].contains("Version 1 rules."),
+        "context files must be lazy, not turn 1: {}",
+        stream_msgs[0]
+    );
+    assert!(
+        !stream_msgs[1].contains("[Local tools] visible block"),
+        "minimal scaffold must NOT be resent after /reload: {}",
         stream_msgs[1]
     );
     assert!(
-        !stream_msgs[1].contains("[Session] cwd"),
-        "unchanged session_isolation must NOT be resent after /reload: {}",
+        stream_msgs[1].contains("[Session] cwd"),
+        "lazy isolation flushes on /reload: {}",
         stream_msgs[1]
     );
 }
@@ -4430,9 +4378,19 @@ async fn bridged_mcp_image_result_uploads_to_vm_and_forwards_server_instructions
         .collect();
     assert_eq!(stream_msgs.len(), 2, "expected 2 chat.stream rounds");
     assert!(
-        stream_msgs[0].contains("Use observe first, then screenshot for visual verification."),
-        "turn 1 preamble must forward MCP server instructions: {}",
+        !stream_msgs[0].contains("Use observe first"),
+        "server instructions are lazy, not turn 1: {}",
         stream_msgs[0]
+    );
+    assert!(
+        stream_msgs[0].contains("computer-use: screenshot"),
+        "turn 1 minimal catalog lists external tool names: {}",
+        stream_msgs[0]
+    );
+    assert!(
+        stream_msgs[1].contains("Use observe first, then screenshot for visual verification."),
+        "first tool result must flush lazy MCP server instructions: {}",
+        stream_msgs[1]
     );
     assert!(
         stream_msgs[1].contains("1024x576 | screen 1920x1080"),

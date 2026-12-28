@@ -3217,6 +3217,57 @@ impl SessionMcpBridge {
          External MCP: {\"server\":\"s\",\"tool\":\"t\",\"arguments\":{}}"
     }
 
+    /// Minimal Turn-1 catalog: one line per server, tool names plus
+    /// required arguments (except a lone `path`/`pattern`, which the
+    /// protocol example already shows). Names-only proved too weak live:
+    /// the model ignored local tools and searched its own VM instead.
+    /// Argument details, descriptions, server instructions and diagnostics
+    /// are lazy (full catalog rides the first tool-result / `/reload`), so a
+    /// plain quick-chat first message stays under ~400 scaffold bytes. A
+    /// wrong-argument first call self-heals: the error result carries the
+    /// full catalog for the retry.
+    pub async fn build_minimal_catalog(&self) -> String {
+        let tools_guard = self.tools.lock().await;
+        let mut lines = Vec::new();
+        for srv in &self.order {
+            let Some(tlist) = tools_guard.get(srv) else {
+                continue;
+            };
+            if tlist.is_empty() {
+                continue;
+            }
+            let prefix = format!("{srv}.");
+            let names: Vec<String> = tlist
+                .iter()
+                .filter_map(|desc| {
+                    let raw = desc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let short = raw.strip_prefix(&prefix).unwrap_or(raw);
+                    if short.is_empty() {
+                        return None;
+                    }
+                    let required: Vec<&str> = desc
+                        .get("inputSchema")
+                        .and_then(|v| v.get("required"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    if required.is_empty()
+                        || (required.len() == 1
+                            && matches!(required[0], "path" | "pattern" | "command" | "name"))
+                    {
+                        Some(short.to_string())
+                    } else {
+                        Some(format!("{short}({})", required.join(",")))
+                    }
+                })
+                .collect();
+            if !names.is_empty() {
+                lines.push(format!("{srv}: {}", names.join(" ")));
+            }
+        }
+        lines.join("\n")
+    }
+
     /// Build only the dynamically discovered `[Local MCP Tools]` server & tool catalog.
     pub async fn build_tools_catalog_only(&self) -> String {
         let tools_guard = self.tools.lock().await;

@@ -19,7 +19,7 @@ use mused_core::config::{config_vm_id, env_int, load_config_at, EnvMap, MusedPat
 use mused_core::media::{
     download_dir_for, event_text, extract_history_events, extract_widget_choices,
     is_commentary_payload, normalize_remote_path, parse_resources, replace_widget_tokens,
-    upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES, NO_WIDGET_INSTRUCTIONS,
+    upload_bytes_chunked, DEFAULT_UPLOAD_CHUNK_BYTES,
 };
 use mused_core::skills::sync_skills_to_vm;
 use mused_core::usage::UsageInfo;
@@ -357,6 +357,7 @@ struct SessionState {
     preamble_block_hashes: BTreeMap<String, String>,
     needs_compaction_refresh: bool,
     pending_reload_refresh: bool,
+    lazy_context_pending: bool,
     pending_fork_context: Option<String>,
     pending_skill: Option<(String, String)>,
     turn_gate: Arc<Mutex<()>>,
@@ -1331,6 +1332,11 @@ impl MuseACPAgent {
             .as_ref()
             .map(|r| r.preamble_block_hashes.clone())
             .unwrap_or_default();
+        let prior_lazy_pending = prior_record
+            .as_ref()
+            .and_then(|r| r.extra.get("lazy_context_pending"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let prior_delivered_seq = prior_record
             .as_ref()
             .and_then(|r| r.last_delivered_seq)
@@ -1365,7 +1371,10 @@ impl MuseACPAgent {
                 title,
                 archived,
                 mcp_bridge: Some(bridge),
-                sent_context_preamble: false,
+                // Any prior scaffold version already in this Muse thread
+                // counts as sent; never re-scaffold a resumed thread.
+                sent_context_preamble: prior_preamble_hash.is_some(),
+                lazy_context_pending: prior_lazy_pending,
                 last_preamble_hash: prior_preamble_hash,
                 preamble_block_hashes: prior_preamble_block_hashes,
                 needs_compaction_refresh: false,
@@ -2790,60 +2799,87 @@ impl MuseACPAgent {
         }
     }
 
-    /// Assemble Turn-1 / `/reload` preamble blocks in strict STATIC-FIRST, DYNAMIC-SECOND order.
-    async fn assemble_preamble_blocks(
+    /// Minimal Turn-1 scaffold (<400 bytes after the user prompt for a plain
+    /// quick-chat): one-line isolation + choices, one-line tool protocol
+    /// with a JSON example, names-only catalog (one line per server). No
+    /// keyword detection: local tools stay callable on every first prompt,
+    /// including image/general chat. Everything heavier is lazy — see
+    /// `assemble_lazy_blocks`.
+    async fn build_minimal_scaffold(
+        &self,
+        cwd: &Path,
+        bridge: Option<&Arc<SessionMcpBridge>>,
+        supports_suggestions: bool,
+    ) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let isolation =
+            mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env());
+        let mut head = String::from("[mused]");
+        if isolation {
+            head.push_str(&format!(
+                " cwd `{}` LOCAL, not your VM; this thread only.",
+                cwd.display()
+            ));
+        }
+        if !supports_suggestions {
+            head.push_str(" Number choices.");
+        }
+        if head.len() > "[mused]".len() {
+            lines.push(head);
+        }
+        if let Some(b) = bridge {
+            if b.has_tools().await {
+                lines.push(
+                    "[Local tools] visible block, then stop:\n```mused-tool-call\n\
+                     {\"tool\":\"workspace.read_file\",\"arguments\":{\"path\":\"a.md\"}}\n```"
+                        .to_string(),
+                );
+                let catalog = b.build_minimal_catalog().await;
+                if !catalog.is_empty() {
+                    lines.push(catalog);
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Heavy context blocks, sent lazily with the first local tool result
+    /// (or on `/reload` / post-compaction refresh, whichever comes first) —
+    /// never on the first user message. Full isolation (scratch dir +
+    /// sandbox-link delivery rule), full tool catalog (args, descriptions,
+    /// server instructions, diagnostics), context files, skills catalog and
+    /// custom instructions.
+    async fn assemble_lazy_blocks(
         &self,
         cwd: &Path,
         muse_sid: &str,
         bridge: Option<&Arc<SessionMcpBridge>>,
-        supports_suggestions: bool,
     ) -> Vec<(&'static str, String)> {
         let mut blocks: Vec<(&'static str, String)> = Vec::new();
-        let bridge_has_tools = match bridge {
-            Some(b) => b.has_tools().await,
-            None => false,
-        };
-
-        // 1. STATIC: local tool calling protocol rules
-        if bridge_has_tools {
-            blocks.push((
-                "tool_rules",
-                SessionMcpBridge::static_tool_call_instructions().to_string(),
-            ));
-        }
-        // 2. STATIC: plain-text widget fallback instructions
-        if !supports_suggestions {
-            blocks.push(("no_widget", NO_WIDGET_INSTRUCTIONS.to_string()));
-        }
-        // 3. DYNAMIC: session & project isolation scope
         if mused_core::config::env_bool("MUSED_SESSION_ISOLATION", true, self.backend.env()) {
             blocks.push((
                 "session_isolation",
                 build_session_isolation_preamble(cwd, muse_sid),
             ));
         }
-        // 4. DYNAMIC: discovered local MCP tools catalog
-        if bridge_has_tools {
-            if let Some(b) = bridge {
+        if let Some(b) = bridge {
+            if b.has_tools().await {
                 let catalog = b.build_tools_catalog_only().await;
                 if !catalog.is_empty() {
                     blocks.push(("mcp_tools", catalog));
                 }
             }
         }
-        // 5. DYNAMIC: workspace & user context files (AGENTS.md / CLAUDE.md)
         let context_files = mused_core::build_context_files_prompt(Some(cwd), self.backend.env());
         if !context_files.is_empty() {
             blocks.push(("context_files", context_files));
         }
-        // 6. DYNAMIC: workspace & user skills catalog
         let can_read_skill = bridge.is_some_and(|b| b.has_local_fs());
         let skills_catalog =
             mused_core::build_skills_catalog_prompt(Some(cwd), self.backend.env(), can_read_skill);
         if !skills_catalog.is_empty() {
             blocks.push(("skills_catalog", skills_catalog));
         }
-        // 7. DYNAMIC: custom append-prompt instructions
         let custom_instructions = mused_core::build_append_prompt(
             Some(cwd),
             self.append_prompt.as_deref(),
@@ -2852,8 +2888,60 @@ impl MuseACPAgent {
         if !custom_instructions.is_empty() {
             blocks.push(("custom_instructions", custom_instructions));
         }
-
         blocks
+    }
+
+    /// Flush lazy context if still pending, or (after `/reload`) only the
+    /// blocks whose hash changed since the last flush. Returns the text to
+    /// append to the outbound message, if any. Persists block hashes and
+    /// clears the pending flag so a resumed session does not re-send.
+    async fn take_lazy_context(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        muse_sid: &str,
+        bridge: Option<&Arc<SessionMcpBridge>>,
+        only_changed: bool,
+    ) -> Option<String> {
+        let (pending, prior_hashes) = {
+            let map = self.sessions.lock().await;
+            let sess = map.get(session_id)?;
+            (
+                sess.lazy_context_pending,
+                sess.preamble_block_hashes.clone(),
+            )
+        };
+        if !pending && !only_changed {
+            return None;
+        }
+        let blocks = self.assemble_lazy_blocks(cwd, muse_sid, bridge).await;
+        let mut new_hashes = BTreeMap::new();
+        let mut new_tokens = BTreeMap::new();
+        let mut parts: Vec<&str> = Vec::new();
+        for (name, body) in &blocks {
+            let h = fnv1a_hex(body);
+            if pending || prior_hashes.get(*name).map(String::as_str) != Some(h.as_str()) {
+                parts.push(body.as_str());
+            }
+            new_hashes.insert((*name).to_string(), h);
+            new_tokens.insert((*name).to_string(), estimate_text_tokens(body));
+        }
+        let mut fields = Map::new();
+        fields.insert("lazy_context_pending".into(), Value::Bool(false));
+        if let Ok(hashes_val) = serde_json::to_value(&new_hashes) {
+            fields.insert("preamble_block_hashes".into(), hashes_val);
+        }
+        let _ = self.session_store.upsert(session_id, fields);
+        if let Some(sess) = self.sessions.lock().await.get_mut(session_id) {
+            sess.lazy_context_pending = false;
+            sess.preamble_block_hashes = new_hashes;
+            sess.context.set_preamble_blocks(new_tokens);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
     }
 
     /// Build a compact post-compaction re-anchoring block to prevent instruction rot after Muse compacts.
@@ -3107,8 +3195,6 @@ impl MuseACPAgent {
             mut pending_skill,
             mut pending_fork_context,
             sent_preamble,
-            last_preamble_hash,
-            preamble_block_hashes,
             needs_compaction_refresh,
             pending_reload_refresh,
             mut last_seq,
@@ -3131,8 +3217,6 @@ impl MuseACPAgent {
                 sess.pending_skill.take(),
                 sess.pending_fork_context.take(),
                 sess.sent_context_preamble,
-                sess.last_preamble_hash.clone(),
-                sess.preamble_block_hashes.clone(),
                 sess.needs_compaction_refresh,
                 sess.pending_reload_refresh,
                 sess.last_stream_seq,
@@ -3282,110 +3366,48 @@ impl MuseACPAgent {
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         let supports_subagents = self.client_supports_subagents().await;
         if !sent_preamble {
-            let blocks = self
-                .assemble_preamble_blocks(&cwd, &muse_sid, bridge.as_ref(), supports_suggestions)
+            // User prompt FIRST, minimal scaffold after `---`: the scaffold
+            // is visible in the Muse thread, so the title/preview must be
+            // the user's words and the scaffold itself stays <400 bytes for
+            // a plain quick-chat. Heavy context is lazy (first tool result
+            // or `/reload`).
+            let scaffold = self
+                .build_minimal_scaffold(&cwd, bridge.as_ref(), supports_suggestions)
                 .await;
-            let mut block_hashes = BTreeMap::new();
-            let mut block_tokens = BTreeMap::new();
-            for (name, body) in &blocks {
-                block_hashes.insert((*name).to_string(), fnv1a_hex(body));
-                block_tokens.insert((*name).to_string(), estimate_text_tokens(body));
+            let digest = fnv1a_hex(&scaffold);
+            if !scaffold.is_empty() {
+                user_message = format!("{user_message}\n\n---\n{scaffold}");
             }
-            if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                sess.context.set_preamble_blocks(block_tokens);
-                sess.needs_compaction_refresh = false;
-                sess.pending_reload_refresh = false;
-            }
-            if !blocks.is_empty() {
-                let joined_preamble = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let digest = fnv1a_hex(&joined_preamble);
-                if last_preamble_hash.as_deref() != Some(digest.as_str()) {
-                    // User prompt FIRST: the scaffold is visible in the Muse
-                    // thread, so the thread title/preview must be the user's
-                    // words, not bridge scaffolding.
-                    user_message = format!(
-                        "{user_message}\n\n---\n[mused session context]\n{joined_preamble}"
-                    );
-                    let mut fields = Map::new();
-                    fields.insert("preamble_hash".into(), Value::String(digest.clone()));
-                    if let Ok(hashes_val) = serde_json::to_value(&block_hashes) {
-                        fields.insert("preamble_block_hashes".into(), hashes_val);
-                    }
-                    let _ = self.session_store.upsert(&session_id, fields);
-                    if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                        sess.last_preamble_hash = Some(digest);
-                        sess.preamble_block_hashes = block_hashes;
-                    }
-                } else if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    if sess.preamble_block_hashes.is_empty() {
-                        sess.preamble_block_hashes = block_hashes;
-                    }
-                }
-            }
+            let mut fields = Map::new();
+            fields.insert("preamble_hash".into(), Value::String(digest.clone()));
+            fields.insert("lazy_context_pending".into(), Value::Bool(true));
+            let _ = self.session_store.upsert(&session_id, fields);
             if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                 sess.sent_context_preamble = true;
+                sess.lazy_context_pending = true;
+                sess.last_preamble_hash = Some(digest);
+                sess.needs_compaction_refresh = false;
+                sess.pending_reload_refresh = false;
+                let mut tokens = BTreeMap::new();
+                tokens.insert(
+                    "scaffold_minimal".to_string(),
+                    estimate_text_tokens(&scaffold),
+                );
+                sess.context.set_preamble_blocks(tokens);
             }
         } else {
             if pending_reload_refresh {
                 if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
                     sess.pending_reload_refresh = false;
                 }
-                let blocks = self
-                    .assemble_preamble_blocks(
-                        &cwd,
-                        &muse_sid,
-                        bridge.as_ref(),
-                        supports_suggestions,
-                    )
-                    .await;
-                let mut new_hashes = BTreeMap::new();
-                let mut new_tokens = BTreeMap::new();
-                let mut changed_parts = Vec::new();
-                for (name, body) in &blocks {
-                    let h = fnv1a_hex(body);
-                    let t = estimate_text_tokens(body);
-                    if preamble_block_hashes.get(*name).map(String::as_str) != Some(h.as_str()) {
-                        changed_parts.push(body.as_str());
-                    }
-                    new_hashes.insert((*name).to_string(), h);
-                    new_tokens.insert((*name).to_string(), t);
-                }
-                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    sess.context.set_preamble_blocks(new_tokens);
-                }
-                let joined_all = blocks
-                    .iter()
-                    .map(|(_, body)| body.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let new_digest = if joined_all.is_empty() {
-                    None
-                } else {
-                    Some(fnv1a_hex(&joined_all))
-                };
-                if !changed_parts.is_empty() {
-                    user_message = format!(
-                        "{user_message}\n\n---\n[mused reloaded context]\n{}",
-                        changed_parts.join("\n\n")
-                    );
-                }
-                let mut fields = Map::new();
-                if let Some(ref d) = new_digest {
-                    fields.insert("preamble_hash".into(), Value::String(d.clone()));
-                }
-                if let Ok(hashes_val) = serde_json::to_value(&new_hashes) {
-                    fields.insert("preamble_block_hashes".into(), hashes_val);
-                }
-                let _ = self.session_store.upsert(&session_id, fields);
-                if let Some(sess) = self.sessions.lock().await.get_mut(&session_id) {
-                    if let Some(d) = new_digest {
-                        sess.last_preamble_hash = Some(d);
-                    }
-                    sess.preamble_block_hashes = new_hashes;
+                // `/reload` flushes pending lazy context in full; after a
+                // flush it injects only changed blocks.
+                if let Some(lazy) = self
+                    .take_lazy_context(&session_id, &cwd, &muse_sid, bridge.as_ref(), true)
+                    .await
+                {
+                    user_message =
+                        format!("{user_message}\n\n---\n[mused reloaded context]\n{lazy}");
                 }
             }
 
@@ -3398,6 +3420,12 @@ impl MuseACPAgent {
                     .await;
                 if !refresh_block.is_empty() {
                     user_message = format!("{user_message}\n\n---\n{refresh_block}");
+                }
+                if let Some(lazy) = self
+                    .take_lazy_context(&session_id, &cwd, &muse_sid, bridge.as_ref(), false)
+                    .await
+                {
+                    user_message = format!("{user_message}\n\n---\n[mused context]\n{lazy}");
                 }
             }
         }
@@ -3664,6 +3692,14 @@ impl MuseACPAgent {
                          Please retry with valid JSON (verify balanced closing braces `}}}}` and string escaping). \
                          For large multi-line files, you can also use `workspace.run_command` with a single-quoted heredoc (`cat <<'EOF' > path`) to avoid JSON-escaping long source code."
                     );
+                    if let Some(lazy) = self
+                        .take_lazy_context(&session_id, &cwd, &muse_sid, bridge.as_ref(), false)
+                        .await
+                    {
+                        outbound.push_str(&format!(
+                            "\n\n---\n[mused context]\n{lazy}\n\nContinue the task now."
+                        ));
+                    }
                     round_idx += 1;
                     continue;
                 }
@@ -3692,6 +3728,17 @@ impl MuseACPAgent {
             outbound = self
                 .execute_bridged_tool_calls(&session_id, b, &turn.tool_calls, cancel.clone())
                 .await;
+            // First local tool call flushes the lazy heavy context with its
+            // result, so the model gets full args/descriptions/context
+            // files/skills/custom instructions from here on.
+            if let Some(lazy) = self
+                .take_lazy_context(&session_id, &cwd, &muse_sid, bridge.as_ref(), false)
+                .await
+            {
+                outbound.push_str(&format!(
+                    "\n\n---\n[mused context]\n{lazy}\n\nContinue the task now."
+                ));
+            }
             if !turn.tool_call_parse_errors.is_empty() {
                 let details = turn
                     .tool_call_parse_errors
