@@ -4097,6 +4097,90 @@ async fn minimal_scaffold_turn1_and_lazy_context_on_reload() {
 }
 
 #[tokio::test]
+async fn conditional_scaffold_quick_chat_image_clean_then_file_followup_injects_once() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp
+        .path()
+        .join(".troupe")
+        .join("quick-chats")
+        .join("abc123");
+    fs::create_dir_all(&ws).unwrap();
+
+    let backend = MockBackend::new(&tmp);
+    for seq in 1..=3 {
+        let mut turn = VecDeque::new();
+        turn.push_back(json!({
+            "seq": seq,
+            "event_name": "delta.turn_done",
+            "payload": { "session_id": "muse-sess-1" }
+        }));
+        backend.turn_streams.lock().await.push_back(turn);
+    }
+    let sink_raw = MockSink::new(RequestPermissionResult::selected("allow_once"));
+    let agent = MuseACPAgent::new(
+        Arc::clone(&backend) as Arc<dyn MuseBackend>,
+        Arc::new(SinkHandle(Arc::clone(&sink_raw))),
+        Some(AcpMode::FullAuto),
+    );
+    let sess = agent
+        .session_new(SessionNewParams {
+            cwd: ws.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Pure image prompt in quick-chat: user's words only, zero scaffold.
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "buatkan gambar transistor 3d" })],
+        })
+        .await
+        .unwrap();
+    // Follow-up signaling local work: scaffold injected on this prompt.
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "baca file catatan.md lalu ringkas" })],
+        })
+        .await
+        .unwrap();
+    // Next prompt: clean again (injected exactly once).
+    agent
+        .session_prompt(SessionPromptParams {
+            session_id: sess.session_id.clone(),
+            prompt: vec![json!({ "type": "text", "text": "makasih" })],
+        })
+        .await
+        .unwrap();
+
+    let calls = backend.calls.lock().await.clone();
+    let stream_msgs: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "chat.stream")
+        .filter_map(|(_, b)| {
+            b.as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(stream_msgs.len(), 3, "msgs: {stream_msgs:?}");
+    assert_eq!(
+        stream_msgs[0], "buatkan gambar transistor 3d",
+        "quick-chat image prompt must carry zero scaffold bytes"
+    );
+    assert!(
+        stream_msgs[1].starts_with("baca file catatan.md lalu ringkas\n\n---\n[mused] cwd `"),
+        "file follow-up must inject scaffold once: {}",
+        stream_msgs[1]
+    );
+    assert!(stream_msgs[1].contains("[Local tools] visible block"));
+    assert_eq!(stream_msgs[2], "makasih", "scaffold injected exactly once");
+}
+
+#[tokio::test]
 async fn slash_reload_rediscovers_and_injects_only_changed_preamble_blocks() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("project");

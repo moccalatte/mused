@@ -435,6 +435,184 @@ fn fnv1a_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// True when `cwd` is a Troupe quick-chat scratch folder
+/// (`.../.troupe/quick-chats/<id>`), i.e. a plain chat with no project.
+/// Windows and POSIX separators both count; the path need not exist on
+/// this host (remote workspace).
+fn is_quick_chat_cwd(cwd: &Path) -> bool {
+    let normalized = cwd.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    parts
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case(".troupe") && w[1].eq_ignore_ascii_case("quick-chats"))
+}
+
+/// Conservative local-work heuristic: does this prompt plausibly need the
+/// client's local files/tools? Errs toward `true` (inject the scaffold)
+/// on any local signal — file/folder words (ID+EN), Windows/UNC/home/
+/// relative paths, known file extensions, code/project/terminal terms.
+/// Pure media/general chat ("buatkan gambar transistor 3d") stays false.
+/// A miss is recoverable: the scaffold is injected on the first later
+/// prompt that does signal local work.
+fn prompt_needs_local_tools(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    // Path shapes: C:\ or C:/, UNC \\host, ~/ , ./ ../, backslash paths.
+    let bytes = low.as_bytes();
+    for w in bytes.windows(3) {
+        if w[0].is_ascii_alphabetic() && w[1] == b':' && (w[2] == b'\\' || w[2] == b'/') {
+            return true;
+        }
+    }
+    if low.contains("\\\\")
+        || low.contains("~/")
+        || low.contains("./")
+        || low.contains("../")
+        || low.contains('\\')
+    {
+        return true;
+    }
+    // Known file extensions as `name.ext`.
+    const EXTS: &[&str] = &[
+        ".md",
+        ".txt",
+        ".rs",
+        ".py",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".json",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".html",
+        ".css",
+        ".csv",
+        ".pdf",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".zip",
+        ".exe",
+        ".bat",
+        ".ps1",
+        ".sh",
+        ".sql",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".mp4",
+        ".mp3",
+        ".wav",
+        ".log",
+        ".env",
+        ".gitignore",
+        ".lock",
+    ];
+    if EXTS.iter().any(|e| low.contains(e)) {
+        return true;
+    }
+    // Word signals (ID + EN). Token match on non-alphanumeric boundaries
+    // so "profile" does not fire on "file".
+    const WORDS: &[&str] = &[
+        "file",
+        "files",
+        "folder",
+        "folders",
+        "direktori",
+        "directory",
+        "path",
+        "workspace",
+        "project",
+        "proyek",
+        "repo",
+        "repository",
+        "git",
+        "commit",
+        "branch",
+        "code",
+        "kode",
+        "coding",
+        "script",
+        "program",
+        "terminal",
+        "command",
+        "perintah",
+        "build",
+        "compile",
+        "debug",
+        "bug",
+        "error",
+        "test",
+        "tes",
+        "deploy",
+        "install",
+        "baca",
+        "read",
+        "tulis",
+        "write",
+        "edit",
+        "ubah",
+        "hapus",
+        "delete",
+        "simpan",
+        "save",
+        "download",
+        "unduh",
+        "upload",
+        "unggah",
+        "rename",
+        "pindah",
+        "move",
+        "copy",
+        "salin",
+        "grep",
+        "cari di",
+        "search in",
+        "isi folder",
+        "daftar file",
+        "list files",
+        "laptop",
+        "komputer",
+        "pc",
+        "thinkpad",
+        "lokal",
+        "local",
+        "dokumen",
+        "document",
+        "spreadsheet",
+        "presentasi",
+        "presentation",
+        "laporan",
+        "report",
+        "export",
+        "ekspor",
+        "convert",
+        "konversi",
+    ];
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    WORDS.iter().any(|w| {
+        if w.contains(' ') {
+            low.contains(w)
+        } else {
+            tokens.iter().any(|t| t == w)
+        }
+    })
+}
+
+/// Scaffold decision: inject on any project cwd; in a quick-chat only
+/// when the prompt signals local work. Otherwise the user's message goes
+/// out exactly as written and the scaffold stays pending for a later
+/// prompt. Media delivery does not need the scaffold (deterministic
+/// mused-side delivery), and choices render as plain text without it.
+fn should_inject_scaffold(cwd: &Path, prompt: &str) -> bool {
+    !is_quick_chat_cwd(cwd) || prompt_needs_local_tools(prompt)
+}
+
 fn is_placeholder_title(title: &str) -> bool {
     let low = title.trim().to_ascii_lowercase();
     low.is_empty()
@@ -3365,7 +3543,19 @@ impl MuseACPAgent {
 
         let supports_suggestions = self.client_supports_prompt_suggestions().await;
         let supports_subagents = self.client_supports_subagents().await;
-        if !sent_preamble {
+        // Conditional scaffold: a plain quick-chat prompt with no local
+        // signal (e.g. pure image generation) goes out exactly as the
+        // user wrote it — zero added bytes in their thread. The scaffold
+        // stays pending and is injected on the first prompt that signals
+        // local work; project cwds always scaffold on turn 1.
+        let decision_prompt: String = params
+            .prompt
+            .iter()
+            .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !sent_preamble && should_inject_scaffold(&cwd, &decision_prompt) {
             // User prompt FIRST, minimal scaffold after `---`: the scaffold
             // is visible in the Muse thread, so the title/preview must be
             // the user's words and the scaffold itself stays <400 bytes for
