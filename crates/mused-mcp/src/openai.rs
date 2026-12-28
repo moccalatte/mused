@@ -1,7 +1,7 @@
 //! OpenAI-compatible model endpoint (`mused serve`): the third door of
 //! the one binary, beside ACP (agent) and MCP (tools for a mandor).
 //!
-//! Models mirror the muse2chat semantics consumers already use:
+//! Models mirror the model semantics consumers already use:
 //! `muse`/`muse-side` = persistent side chat per conversation (history
 //! matched, only new messages sent), `muse-main` = the main chat,
 //! `muse-ephemeral` = a fresh throwaway thread per request.
@@ -83,7 +83,7 @@ fn mode_for_model(model: &str) -> Option<Mode> {
         "muse" | "muse-side" => Some(Mode::Side),
         "muse-main" => Some(Mode::Main),
         "muse-ephemeral" => Some(Mode::Ephemeral),
-        // m2c parity: small-model aliases some gateways probe with get
+        // gateway parity: small-model aliases some gateways probe with get
         // a throwaway thread instead of a 404.
         other if other.contains("haiku") => Some(Mode::Ephemeral),
         _ => None,
@@ -1328,7 +1328,7 @@ async fn run_turn_locked(
     let (mut content, mut tool_calls) = parse_tool_calls(&raw_text, specs);
     // tool_choice=required/forced but the model answered in prose
     // (live: it used its own weather lookup instead of the client
-    // tool). One repair turn in the same thread, m2c-style.
+    // tool). One repair turn in the same thread, in-thread.
     if tool_call_required(body) && !specs.is_empty() && tool_calls.is_empty() {
         if let Some(sid) = &session_id {
             let names = specs
@@ -1886,7 +1886,7 @@ mod tests {
     }
 
     #[test]
-    fn model_modes_match_m2c_semantics() {
+    fn model_modes_match_documented_semantics() {
         assert_eq!(mode_for_model("muse"), Some(Mode::Side));
         assert_eq!(mode_for_model("muse-side"), Some(Mode::Side));
         assert_eq!(mode_for_model("muse-main"), Some(Mode::Main));
