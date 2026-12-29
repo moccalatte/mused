@@ -104,7 +104,7 @@ By default, `mused mcp` only accepts local paths for `muse_upload` (`local_path`
 
 ## Release Integrity and Trust Model
 
-No release of this fork has been published yet; until one is, build from source (see README) and treat the installers and `mused update` as not yet usable. When releases are published at <https://github.com/moccalatte/mused/releases>, they will be built by the `Release` GitHub Actions workflow from a version tag. Every third-party action in CI and release workflows is pinned to a full 40-character commit SHA.
+Releases of this fork are published at <https://github.com/moccalatte/mused/releases>, built by the `Release` GitHub Actions workflow from a version tag (native runners per platform, smoke-tested where the runner can execute the binary). Every third-party action in CI and release workflows is pinned to a full 40-character commit SHA.
 
 Each such release will publish these assets:
 

@@ -4,7 +4,7 @@ All notable changes to `mused` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
 
 Fork changes in `moccalatte/mused` (based on upstream `yodeput/mused` v0.3.0):
 
@@ -34,7 +34,7 @@ Fork changes in `moccalatte/mused` (based on upstream `yodeput/mused` v0.3.0):
 
 - **Desktop tools default off:** The 19 `desktop.*` computer-use tools are exposed only with `MUSED_DESKTOP_TOOLS=1`.
 - **Fork release channel:** The self-updater (`mused update`), `install.sh`, and `install.ps1` now download releases, checksums, and attestations from `moccalatte/mused` instead of upstream. Installers keep the `MUSED_GITHUB_API_URL` / `MUSED_RELEASES_BASE_URL` base-URL overrides; there is no environment override for the update repository itself.
-- **Docs:** README rewritten short, with a usage guide (supervisor/MCP delegate setup, ACP, smart-approve tiers, CLI, config, limitations). It states plainly that no fork release exists yet, so building from source is the only working install path and the installers/`mused update` have nothing to download until a release is published. SECURITY.md says the same. Workspace version is `0.4.0-dev.1` so fork builds are distinguishable from upstream `0.3.0` via `--version`.
+- **Docs:** README rewritten short, with a usage guide (supervisor/MCP delegate setup, ACP, smart-approve tiers, CLI, config, limitations) plus an Indonesian step-by-step guide (`docs/guide-id.md`). First fork release: prebuilt binaries for Windows x86_64, macOS arm64/x86_64, and Linux x86_64/arm64 (static musl) with SHA256SUMS and provenance attestations; installers and `mused update` download from this fork's releases.
 
 ## [0.3.0] - 2026-12-24
 

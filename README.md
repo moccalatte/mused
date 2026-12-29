@@ -27,19 +27,48 @@ tool profile, approval tools, and fail-closed hardening. Details in
 
 ## Install
 
-Build from source (Rust 1.85+). There is no prebuilt release of this
-fork yet, so the one-line installers and `mused update` have nothing to
-download until one is published — building is the working path today.
+Prebuilt binaries for Windows x86_64, macOS arm64 + x86_64, and Linux
+x86_64 + arm64 (static musl) are on the
+[Releases](https://github.com/moccalatte/mused/releases) page, with
+`SHA256SUMS.txt` and build-provenance attestations. One binary, no
+Python/Node runtime.
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/moccalatte/mused/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/moccalatte/mused/main/install.ps1 | iex
+```
+
+The installers download the release archive for your platform and
+verify its SHA-256 before installing. Prefer not to pipe a script?
+Download the archive + `SHA256SUMS.txt` from Releases and verify by
+hand. `mused update` self-updates from the same releases.
+
+Build from source instead (Rust 1.85+):
 
 ```sh
 git clone https://github.com/moccalatte/mused.git
 cd mused
-cargo build --release --bin mused
+cargo build --release --locked --bin mused
 install -m 0755 target/release/mused ~/.local/bin/mused
 ```
 
-One binary, no Python/Node runtime. Linux, macOS, and Windows are
-supported by the codebase; this fork is tested on Linux.
+If Cargo cannot fetch the network at all (e.g. Windows Schannel
+`SEC_E_NO_CREDENTIALS`), build offline from a vendored bundle:
+`cargo vendor vendor`, point `.cargo/config.toml` at it, then
+`cargo build --release --offline --locked --bin mused`.
+
+Tested live on Linux; the Windows/macOS/arm64 binaries are built and
+smoke-tested by CI on their native runners but not yet proven on
+physical devices by the maintainer. A step-by-step guide in
+Indonesian covering all three doors is in
+[docs/guide-id.md](docs/guide-id.md).
 
 ## Sign in
 
@@ -238,7 +267,7 @@ Every command accepts `--json`. Run `mused <command> --help` for options.
 | `browser <task_id>` | Live VM browser viewer, take/give back control |
 | `config` / `skills` / `push-cwd` | Model/effort, sync skills, sync a project |
 | `acp` / `mcp` | Run the ACP or MCP server |
-| `update` | Update from this fork's releases (none published yet) |
+| `update` | Update from this fork's GitHub releases |
 
 ## Configuration
 
