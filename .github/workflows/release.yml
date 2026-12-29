@@ -113,16 +113,13 @@ jobs:
             smoke: true
             musl: true
             codesign: false
+          # One macOS job builds both arches: macOS runner concurrency
+          # is 1 here and a second queued mac job gets queue-cancelled.
           - target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             os: macos-15
             archive_ext: tar.gz
             smoke: true
-            musl: false
-            codesign: true
-          - target: x86_64-apple-darwin
-            os: macos-15
-            archive_ext: tar.gz
-            smoke: false
             musl: false
             codesign: true
           - target: x86_64-pc-windows-msvc
@@ -146,7 +143,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -156,9 +153,17 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin mused
 
+      - name: Build extra target binary (macOS x86_64)
+        if: matrix.extra_target
+        run: cargo build --release --locked --target ${{ matrix.extra_target }} --bin mused
+
       - name: Ad-hoc codesign binary (macOS)
         if: matrix.codesign
-        run: codesign --force --sign - "target/${{ matrix.target }}/release/mused"
+        run: |
+          codesign --force --sign - "target/${{ matrix.target }}/release/mused"
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            codesign --force --sign - "target/${{ matrix.extra_target }}/release/mused"
+          fi
 
       - name: Smoke test and package (Unix)
         if: matrix.archive_ext == 'tar.gz'
@@ -168,6 +173,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           DO_SMOKE: ${{ matrix.smoke }}
           IS_MUSL: ${{ matrix.musl }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/mused"
@@ -191,6 +197,12 @@ jobs:
           ARCHIVE="dist/mused-${VERSION}-${TARGET}.tar.gz"
           tar -czf "$ARCHIVE" -C "target/${TARGET}/release" mused
           ls -lh "$ARCHIVE"
+          if [ -n "${EXTRA_TARGET:-}" ]; then
+            file "target/${EXTRA_TARGET}/release/mused"
+            EXTRA_ARCHIVE="dist/mused-${VERSION}-${EXTRA_TARGET}.tar.gz"
+            tar -czf "$EXTRA_ARCHIVE" -C "target/${EXTRA_TARGET}/release" mused
+            ls -lh "$EXTRA_ARCHIVE"
+          fi
 
       - name: Smoke test and package (Windows)
         if: matrix.archive_ext == 'zip'
